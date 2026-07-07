@@ -1005,6 +1005,93 @@ TSharedPtr<FJsonObject> HandleAddQuickConvert(const TSharedPtr<FJsonObject>& Req
 	return Reply;
 }
 
+TSharedPtr<FJsonObject> HandleAddQuickConvertMany(const TSharedPtr<FJsonObject>& Req)
+{
+	const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
+	if (!Req->TryGetArrayField(TEXT("items"), Items) || !Items)
+	{
+		return MakeJsonError(TEXT("missing_field"),
+			TEXT("add_quick_convert_many requires an 'items' array"));
+	}
+
+	TArray<TSharedPtr<FJsonValue>> Results;
+	int32 Converted = 0;
+	int32 Failed = 0;
+
+	for (int32 Index = 0; Index < Items->Num(); ++Index)
+	{
+		TSharedPtr<FJsonObject> ItemResult = MakeShared<FJsonObject>();
+		ItemResult->SetNumberField(TEXT("index"), Index);
+
+		const TSharedPtr<FJsonValue>& RawItem = (*Items)[Index];
+		const TSharedPtr<FJsonObject>* Item = nullptr;
+		if (!RawItem.IsValid() || !RawItem->TryGetObject(Item)
+			|| !Item || !Item->IsValid())
+		{
+			ItemResult->SetBoolField(TEXT("ok"), false);
+			ItemResult->SetStringField(TEXT("error"), TEXT("item must be an object"));
+			Results.Add(MakeShared<FJsonValueObject>(ItemResult));
+			++Failed;
+			continue;
+		}
+
+		FString Key, Err;
+		bool bByName = false;
+		if (!ResolveActorKey(*Item, Key, bByName, Err))
+		{
+			ItemResult->SetBoolField(TEXT("ok"), false);
+			ItemResult->SetStringField(TEXT("error"),
+				FString::Printf(TEXT("add_quick_convert_many[%d]: %s"), Index, *Err));
+			Results.Add(MakeShared<FJsonValueObject>(ItemResult));
+			++Failed;
+			continue;
+		}
+		ItemResult->SetStringField(TEXT("target"), Key);
+
+		bool bStatic = false, bComplexMesh = false, bDrivenByUnreal = false;
+		(*Item)->TryGetBoolField(TEXT("static"), bStatic);
+		(*Item)->TryGetBoolField(TEXT("complex_mesh"), bComplexMesh);
+		(*Item)->TryGetBoolField(TEXT("driven_by_unreal"), bDrivenByUnreal);
+		double CoACDThreshold = 0.05;
+		(*Item)->TryGetNumberField(TEXT("coacd_threshold"), CoACDThreshold);
+		FVector Friction(1.0, 1.0, 1.0);
+		ReadVec3(*Item, TEXT("friction"), Friction, FVector(1, 1, 1));
+
+		FString ActorName;
+		if (!URLabLevelOps::AddQuickConvertSync(
+				Key, bStatic, bComplexMesh,
+				static_cast<float>(CoACDThreshold),
+				bDrivenByUnreal, Friction,
+				ActorName, Err))
+		{
+			ItemResult->SetBoolField(TEXT("ok"), false);
+			ItemResult->SetStringField(TEXT("error"), Err);
+			Results.Add(MakeShared<FJsonValueObject>(ItemResult));
+			++Failed;
+			continue;
+		}
+
+		ItemResult->SetBoolField(TEXT("ok"), true);
+		ItemResult->SetStringField(TEXT("actor_name"), ActorName);
+		ItemResult->SetBoolField(TEXT("static"), bStatic);
+		ItemResult->SetBoolField(TEXT("complex_mesh"), bComplexMesh);
+		ItemResult->SetNumberField(TEXT("coacd_threshold"), CoACDThreshold);
+		ItemResult->SetBoolField(TEXT("driven_by_unreal"), bDrivenByUnreal);
+		Results.Add(MakeShared<FJsonValueObject>(ItemResult));
+		++Converted;
+	}
+
+	TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+	Reply->SetStringField(TEXT("op"), TEXT("add_quick_convert_many_ok"));
+	Reply->SetNumberField(TEXT("requested"), Items->Num());
+	Reply->SetNumberField(TEXT("converted"), Converted);
+	Reply->SetNumberField(TEXT("failed"), Failed);
+	Reply->SetBoolField(TEXT("requires_pie_restart"),
+		GEditor ? GEditor->IsPlayingSessionInEditor() : false);
+	Reply->SetArrayField(TEXT("results"), Results);
+	return Reply;
+}
+
 TSharedPtr<FJsonObject> HandleListBlueprints(const TSharedPtr<FJsonObject>& /*Req*/)
 {
 	TArray<TSharedPtr<FJsonValue>> Items;
@@ -1758,6 +1845,12 @@ void RegisterAll()
 		GameThreadHandler(&HandleAddQuickConvert),
 		/*Reply=*/{TEXT("op:string"), TEXT("target:string")},
 		/*Required=*/{TEXT("target")});
+	RegEditor(TEXT("add_quick_convert_many"), TEXT("outliner"),
+		GameThreadHandler(&HandleAddQuickConvertMany),
+		/*Reply=*/{TEXT("op:string"), TEXT("requested:int"),
+			TEXT("converted:int"), TEXT("failed:int"),
+			TEXT("requires_pie_restart:bool"), TEXT("results:array")},
+		/*Required=*/{TEXT("items")});
 	RegEditor(TEXT("remove_quick_convert"), TEXT("outliner"),
 		GameThreadHandler(&HandleRemoveQuickConvert),
 		/*Reply=*/{TEXT("op:string"), TEXT("target:string")},
@@ -1847,6 +1940,7 @@ void UnregisterAll()
 	URLabOpRegistry::UnregisterHandler(TEXT("list_actors"));
 	URLabOpRegistry::UnregisterHandler(TEXT("select_actor"));
 	URLabOpRegistry::UnregisterHandler(TEXT("add_quick_convert"));
+	URLabOpRegistry::UnregisterHandler(TEXT("add_quick_convert_many"));
 	URLabOpRegistry::UnregisterHandler(TEXT("remove_quick_convert"));
 	URLabOpRegistry::UnregisterHandler(TEXT("list_blueprints"));
 	URLabOpRegistry::UnregisterHandler(TEXT("draw_marker"));

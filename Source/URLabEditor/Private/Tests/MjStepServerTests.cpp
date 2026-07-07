@@ -40,11 +40,13 @@
 #include "MjTestHelpers.h"
 #include "Bridge/RpcDispatcher.h"
 #include "Bridge/BridgeServer.h"
+#include "Bridge/OpRegistry.h"
 #include "Transport/ZmqRpcTransport.h"
 #include "Bridge/MsgpackHelpers.h"
 #include "MuJoCo/Components/Controllers/MjPDController.h"
 #include "MuJoCo/Components/Actuators/MjActuator.h"
 #include "MuJoCo/Components/Bodies/MjBody.h"
+#include "MuJoCo/Components/Sensors/MjCamera.h"
 #include "MuJoCo/Core/MjPhysicsEngine.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -1753,6 +1755,10 @@ bool FMjStepServerMetaOpReturnsRegistry::RunTest(const FString& Parameters)
 		NamespaceByOp.Contains(TEXT("begin_pie"))
 			&& NamespaceByOp[TEXT("begin_pie")] == TEXT("sim")
 			&& CategoryByOp[TEXT("begin_pie")] == TEXT("editor_only"));
+	TestTrue(TEXT("add_quick_convert_many is editor_only / outliner"),
+		NamespaceByOp.Contains(TEXT("add_quick_convert_many"))
+			&& NamespaceByOp[TEXT("add_quick_convert_many")] == TEXT("outliner")
+			&& CategoryByOp[TEXT("add_quick_convert_many")] == TEXT("editor_only"));
 
 	// `meta` itself is bootstrap-hardcoded in Dispatch and intentionally
 	// NOT in the registry table — that breaks the chicken-and-egg.

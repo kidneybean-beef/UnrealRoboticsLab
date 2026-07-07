@@ -578,6 +578,7 @@ Their wire names mirror the Python methods; see
 - `sim` (PIE lifecycle): `begin_pie`, `stop_pie`, `pie_status`.
 - `outliner`: `list_actors`, `list_blueprints`, `find_actors`,
   `get_actor_bounds`, `select_actor`, `add_quick_convert`,
+  `add_quick_convert_many`,
   `remove_quick_convert`.
 - `debug`: `draw_marker`, `draw_line`, `draw_box`, `draw_arrow`,
   `draw_axes`, `clear_markers`, `set_overlay_text`.
@@ -588,6 +589,23 @@ Their wire names mirror the Python methods; see
 `compile_failed` / `timeout` / `ready`) plus a `compile_error` string,
 and on `ready` embeds a fresh handshake-shaped `handshake_payload` so
 the client re-discovers without an extra `hello`.
+
+`add_quick_convert_many` accepts an `items` array of single
+`add_quick_convert` payloads and returns partial results:
+
+```json
+{
+  "op": "add_quick_convert_many_ok",
+  "requested": 2,
+  "converted": 1,
+  "failed": 1,
+  "requires_pie_restart": false,
+  "results": [
+    {"target": "Cube_1", "ok": true, "actor_name": "StaticMeshActor_1"},
+    {"target": "Missing", "ok": false, "error": "no actor matching 'Missing'"}
+  ]
+}
+```
 
 ## Errors
 

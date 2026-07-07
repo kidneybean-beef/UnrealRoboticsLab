@@ -264,12 +264,15 @@ client.outliner.find_actors(*, class_filter=None, tag=None, name_prefix=None, in
 client.outliner.get_actor_bounds(target, *, by_name=False, components_only=False) -> ActorBounds
 client.outliner.select_actor(target, *, by_name=False) -> None
 client.outliner.add_quick_convert(target, *, by_name=False, static=False, complex_mesh=False, coacd_threshold=0.05, driven_by_unreal=False, friction=(1, 1, 1)) -> None
+client.outliner.add_quick_convert_many(items) -> QuickConvertBatchResult
 client.outliner.remove_quick_convert(target, *, by_name=False) -> None
 ```
 
 `find_actors()` AND-matches across set parameters. `get_actor_bounds()`
 returns an AABB in MJ metres. `add_quick_convert` turns a static-mesh
-actor into a MuJoCo collidable.
+actor into a MuJoCo collidable. `add_quick_convert_many` applies the same
+operation to a list of item dictionaries in one RPC and reports per-item
+success/failure counts.
 
 ### `client.debug` - debug visualisation
 

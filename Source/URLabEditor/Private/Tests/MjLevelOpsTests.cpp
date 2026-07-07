@@ -9,8 +9,11 @@
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
 #include "Dom/JsonObject.h"
+#include "Engine/StaticMeshActor.h"
 
 #include "Bridge/OpRegistry.h"
+#include "MuJoCo/Components/QuickConvert/MjQuickConvertComponent.h"
+#include "MuJoCo/Core/AMjManager.h"
 #include "MjLevelOps.h"
 
 namespace
@@ -683,6 +686,94 @@ bool FMjLevelOpsSnapshot::RunTest(const FString& Parameters)
 	TestFalse(TEXT("in_pie reports false outside PIE"), bInPie);
 	TestTrue(TEXT("snapshot returns the active level path"),
 		LevelPath.Contains(LevelName));
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// add_quick_convert_many: partial-success batch conversion.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjLevelOpsAddQuickConvertMany,
+	"URLab.LevelOps.AddQuickConvertMany",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMjLevelOpsAddQuickConvertMany::RunTest(const FString& Parameters)
+{
+	auto Handler = URLabOpRegistry::GetHandler(TEXT("add_quick_convert_many"));
+	if (!Handler)
+	{
+		AddError(TEXT("add_quick_convert_many handler not installed"));
+		return false;
+	}
+
+	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World)
+	{
+		AddError(TEXT("editor world unavailable"));
+		return false;
+	}
+
+	UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(
+		nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	if (!TestNotNull(TEXT("engine cube mesh"), CubeMesh))
+		return false;
+
+	FActorSpawnParameters Params;
+	Params.SpawnCollisionHandlingOverride =
+		ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	AStaticMeshActor* A = World->SpawnActor<AStaticMeshActor>(
+		FVector::ZeroVector, FRotator::ZeroRotator, Params);
+	AStaticMeshActor* B = World->SpawnActor<AStaticMeshActor>(
+		FVector(100.0, 0.0, 0.0), FRotator::ZeroRotator, Params);
+	if (!TestNotNull(TEXT("actor A"), A) || !TestNotNull(TEXT("actor B"), B))
+		return false;
+	A->GetStaticMeshComponent()->SetStaticMesh(CubeMesh);
+	B->GetStaticMeshComponent()->SetStaticMesh(CubeMesh);
+
+	auto Vec3 = [](double X, double Y, double Z) {
+		TArray<TSharedPtr<FJsonValue>> Arr;
+		Arr.Add(MakeShared<FJsonValueNumber>(X));
+		Arr.Add(MakeShared<FJsonValueNumber>(Y));
+		Arr.Add(MakeShared<FJsonValueNumber>(Z));
+		return Arr;
+	};
+	auto Item = [&](const FString& Target) {
+		TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
+		Obj->SetStringField(TEXT("target"), Target);
+		Obj->SetStringField(TEXT("target_by"), TEXT("actor_name"));
+		Obj->SetBoolField(TEXT("static"), true);
+		Obj->SetBoolField(TEXT("complex_mesh"), false);
+		Obj->SetNumberField(TEXT("coacd_threshold"), 0.05);
+		Obj->SetBoolField(TEXT("driven_by_unreal"), false);
+		Obj->SetArrayField(TEXT("friction"), Vec3(0.5, 0.005, 0.0001));
+		return MakeShared<FJsonValueObject>(Obj);
+	};
+
+	TArray<TSharedPtr<FJsonValue>> Items;
+	Items.Add(Item(A->GetName()));
+	Items.Add(Item(TEXT("missing_qc_actor")));
+	Items.Add(Item(B->GetName()));
+
+	TSharedPtr<FJsonObject> Req = MakeShared<FJsonObject>();
+	Req->SetStringField(TEXT("op"), TEXT("add_quick_convert_many"));
+	Req->SetArrayField(TEXT("items"), Items);
+	TSharedPtr<FJsonObject> Reply = Handler(Req);
+
+	FString Op;
+	Reply->TryGetStringField(TEXT("op"), Op);
+	TestEqual(TEXT("reply op"), Op, FString(TEXT("add_quick_convert_many_ok")));
+	TestEqual(TEXT("requested count"), static_cast<int32>(Reply->GetIntegerField(TEXT("requested"))), 3);
+	TestEqual(TEXT("converted count"), static_cast<int32>(Reply->GetIntegerField(TEXT("converted"))), 2);
+	TestEqual(TEXT("failed count"), static_cast<int32>(Reply->GetIntegerField(TEXT("failed"))), 1);
+
+	const TArray<TSharedPtr<FJsonValue>>* Results = nullptr;
+	TestTrue(TEXT("results array present"), Reply->TryGetArrayField(TEXT("results"), Results) && Results);
+	if (Results)
+		TestEqual(TEXT("result count"), Results->Num(), 3);
+
+	TestNotNull(TEXT("actor A has quick convert"),
+		A->FindComponentByClass<UMjQuickConvertComponent>());
+	TestNotNull(TEXT("actor B has quick convert"),
+		B->FindComponentByClass<UMjQuickConvertComponent>());
 	return true;
 }
 
