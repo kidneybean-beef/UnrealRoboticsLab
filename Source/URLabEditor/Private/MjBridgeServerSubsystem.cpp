@@ -6,6 +6,7 @@
 #include "MjBridgeServerSubsystem.h"
 
 #include "Bridge/BridgeServerConfigUtils.h"
+#include "Misc/App.h"
 #include "URLabEditorLogging.h"
 
 void UURLabBridgeServerSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -42,7 +43,15 @@ void UURLabBridgeServerSubsystem::StartServer()
 	}
 	const FString Endpoint = FString::Printf(TEXT("tcp://0.0.0.0:%d"), Config.StepPort);
 	Server->Start(Endpoint);
-	Server->EnsureShmBound(); // open req.shm/rep.shm under "live"
+	if (FApp::IsUnattended() || IsRunningCommandlet())
+	{
+		UE_LOG(LogURLabEditor, Log,
+			TEXT("[BridgeServer] skipping SHM RPC in unattended/commandlet mode"));
+	}
+	else
+	{
+		Server->EnsureShmBound(); // open req.shm/rep.shm under "live"
+	}
 	UE_LOG(LogURLabEditor, Log,
 		TEXT("[BridgeServer] started on %s (rpc_transports=%d)"),
 		*Endpoint, Server->GetRpcTransports().Num());
