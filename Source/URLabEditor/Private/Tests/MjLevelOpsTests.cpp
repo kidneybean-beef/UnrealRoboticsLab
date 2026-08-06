@@ -778,6 +778,60 @@ bool FMjLevelOpsAddQuickConvertMany::RunTest(const FString& Parameters)
 }
 
 // ---------------------------------------------------------------------------
+// remove_quick_convert: removes physics without deleting the source actor.
+// ---------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjLevelOpsRemoveQuickConvert,
+	"URLab.LevelOps.RemoveQuickConvert",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMjLevelOpsRemoveQuickConvert::RunTest(const FString& Parameters)
+{
+	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World)
+	{
+		AddError(TEXT("editor world unavailable"));
+		return false;
+	}
+
+	FActorSpawnParameters Params;
+	Params.SpawnCollisionHandlingOverride =
+		ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	AStaticMeshActor* Actor = World->SpawnActor<AStaticMeshActor>(
+		FVector::ZeroVector, FRotator::ZeroRotator, Params);
+	if (!TestNotNull(TEXT("source actor"), Actor))
+		return false;
+
+	FString ActorName;
+	FString Error;
+	TestTrue(TEXT("quick convert added"),
+		URLabLevelOps::AddQuickConvertSync(
+			Actor->GetName(),
+			/*bStatic=*/true,
+			/*bComplexMesh=*/false,
+			/*CoACDThreshold=*/0.05f,
+			/*bDrivenByUnreal=*/false,
+			FVector(0.5, 0.005, 0.0001),
+			ActorName,
+			Error));
+	TestNotNull(TEXT("quick convert component exists"),
+		Actor->FindComponentByClass<UMjQuickConvertComponent>());
+
+	FString RemovedActorName;
+	Error.Reset();
+	const bool bRemoved = URLabLevelOps::RemoveQuickConvertSync(
+		Actor->GetName(), RemovedActorName, Error);
+	TestTrue(*FString::Printf(TEXT("quick convert removed: %s"), *Error),
+		bRemoved);
+	TestEqual(TEXT("removed actor name"), RemovedActorName, Actor->GetName());
+	TestNull(TEXT("quick convert component removed"),
+		Actor->FindComponentByClass<UMjQuickConvertComponent>());
+	TestFalse(TEXT("source actor was not deleted"), Actor->IsActorBeingDestroyed());
+	TestNotNull(TEXT("source static mesh component remains"),
+		Actor->GetStaticMeshComponent());
+	return true;
+}
+
+// ---------------------------------------------------------------------------
 // duplicate_actor: end-to-end against an imported BP.
 // ---------------------------------------------------------------------------
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjLevelOpsDuplicateActor,

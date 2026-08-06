@@ -44,6 +44,8 @@ DEFINE_LOG_CATEGORY(LogURLabEditor);
 
 #include "LevelEditor.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "Components/StaticMeshComponent.h"
+#include "Misc/MessageDialog.h"
 #include "MuJoCo/Components/QuickConvert/MjQuickConvertComponent.h"
 #include "ScopedTransaction.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -212,6 +214,25 @@ TSharedRef<FExtender> FURLabEditorModule::OnExtendActorContextMenu(
 					FText::FromString("MuJoCo Quick Convert"),
 					FText::FromString("Add MjQuickConvertComponent with preset configuration"),
 					FNewMenuDelegate::CreateStatic(&FURLabEditorModule::BuildQuickConvertSubMenu, SelectedActors));
+
+				TArray<TWeakObjectPtr<AActor>> QuickConvertActors;
+				for (AActor* Actor : SelectedActors)
+				{
+					if (Actor && Actor->FindComponentByClass<UMjQuickConvertComponent>())
+					{
+						QuickConvertActors.Add(Actor);
+					}
+				}
+				if (!QuickConvertActors.IsEmpty())
+				{
+					MenuBuilder.AddMenuEntry(
+						FText::FromString("Remove MuJoCo Collision"),
+						FText::FromString("Remove MjQuickConvertComponent from the selected actors"),
+						FSlateIcon(),
+						FUIAction(FExecuteAction::CreateStatic(
+							&FURLabEditorModule::RemoveQuickConvert,
+							QuickConvertActors)));
+				}
 			}));
 	}
 
@@ -254,28 +275,71 @@ void FURLabEditorModule::BuildQuickConvertSubMenu(FMenuBuilder& MenuBuilder, TAr
 
 void FURLabEditorModule::ApplyQuickConvert(TArray<TWeakObjectPtr<AActor>> Actors, bool bStatic, bool bComplex)
 {
-	FScopedTransaction Transaction(FText::FromString("MuJoCo Quick Convert"));
-
-	int32 Applied = 0;
+	TArray<AActor*> ActorsToConvert;
+	int32 StaticMeshComponentCount = 0;
 	for (const TWeakObjectPtr<AActor>& WeakActor : Actors)
 	{
 		AActor* Actor = WeakActor.Get();
 		if (!Actor)
 			continue;
 
-		// Skip if already has a QuickConvert component
 		if (Actor->FindComponentByClass<UMjQuickConvertComponent>())
 		{
-			UE_LOG(LogURLabEditor, Warning, TEXT("Actor '%s' already has MjQuickConvertComponent, skipping."), *Actor->GetName());
+			UE_LOG(LogURLabEditor, Warning,
+				TEXT("Actor '%s' already has MjQuickConvertComponent, skipping."),
+				*Actor->GetName());
 			continue;
 		}
 
+		ActorsToConvert.Add(Actor);
+		TArray<UStaticMeshComponent*> StaticMeshComponents;
+		Actor->GetComponents<UStaticMeshComponent>(StaticMeshComponents);
+		StaticMeshComponentCount += StaticMeshComponents.Num();
+	}
+
+	if (ActorsToConvert.IsEmpty())
+		return;
+
+	bool bHideStaticMeshesInGame = false;
+	if (StaticMeshComponentCount > 0)
+	{
+		const FText Title = FText::FromString(TEXT("MuJoCo Quick Convert"));
+		const FText Message = FText::FromString(FString::Printf(
+			TEXT("Hide the converted static mesh%s in game?\n\n")
+				TEXT("Yes sets Hidden in Game on %d static mesh component%s. ")
+				TEXT("The actor itself remains visible, and the meshes remain visible in the editor."),
+			StaticMeshComponentCount == 1 ? TEXT("") : TEXT("es"),
+			StaticMeshComponentCount,
+			StaticMeshComponentCount == 1 ? TEXT("") : TEXT("s")));
+		bHideStaticMeshesInGame =
+			FMessageDialog::Open(EAppMsgType::YesNo, Message, Title)
+			== EAppReturnType::Yes;
+	}
+
+	FScopedTransaction Transaction(FText::FromString("MuJoCo Quick Convert"));
+
+	int32 Applied = 0;
+	for (AActor* Actor : ActorsToConvert)
+	{
 		Actor->Modify();
 
 		// Set mobility to Movable (required for MuJoCo transform sync)
 		if (USceneComponent* Root = Actor->GetRootComponent())
 		{
 			Root->SetMobility(EComponentMobility::Movable);
+		}
+
+		if (bHideStaticMeshesInGame)
+		{
+			TArray<UStaticMeshComponent*> StaticMeshComponents;
+			Actor->GetComponents<UStaticMeshComponent>(StaticMeshComponents);
+			for (UStaticMeshComponent* StaticMeshComponent : StaticMeshComponents)
+			{
+				if (!StaticMeshComponent)
+					continue;
+				StaticMeshComponent->Modify();
+				StaticMeshComponent->SetHiddenInGame(true);
+			}
 		}
 
 		// Create and configure the component
@@ -290,8 +354,38 @@ void FURLabEditorModule::ApplyQuickConvert(TArray<TWeakObjectPtr<AActor>> Actors
 		Applied++;
 	}
 
-	UE_LOG(LogURLabEditor, Log, TEXT("MuJoCo Quick Convert applied to %d actor(s) [Static=%d, Complex=%d]"),
-		Applied, bStatic, bComplex);
+	UE_LOG(LogURLabEditor, Log,
+		TEXT("MuJoCo Quick Convert applied to %d actor(s) [Static=%d, Complex=%d, HiddenInGame=%d]"),
+		Applied, bStatic, bComplex, bHideStaticMeshesInGame);
+}
+
+void FURLabEditorModule::RemoveQuickConvert(TArray<TWeakObjectPtr<AActor>> Actors)
+{
+	FScopedTransaction Transaction(FText::FromString("Remove MuJoCo Collision"));
+
+	int32 Removed = 0;
+	for (const TWeakObjectPtr<AActor>& WeakActor : Actors)
+	{
+		AActor* Actor = WeakActor.Get();
+		if (!Actor)
+			continue;
+
+		UMjQuickConvertComponent* QuickConvert =
+			Actor->FindComponentByClass<UMjQuickConvertComponent>();
+		if (!QuickConvert)
+			continue;
+
+		Actor->Modify();
+		QuickConvert->Modify();
+		Actor->RemoveInstanceComponent(QuickConvert);
+		QuickConvert->DestroyComponent();
+		Actor->GetPackage()->MarkPackageDirty();
+		++Removed;
+	}
+
+	UE_LOG(LogURLabEditor, Log,
+		TEXT("Removed MuJoCo Quick Convert collision from %d actor(s)."),
+		Removed);
 }
 
 void FURLabEditorModule::OnObjectModified(UObject* Object)
