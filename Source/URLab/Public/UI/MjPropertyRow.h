@@ -131,6 +131,8 @@ protected:
 	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|UI")
 	bool bIsControllable = false;
 
+	bool bSuppressValueChanged = false;
+
 	TWeakObjectPtr<UObject> AssociatedObject;
 
 	UFUNCTION()

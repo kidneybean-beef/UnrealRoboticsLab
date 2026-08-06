@@ -31,6 +31,7 @@ class UTextBlock;
 class UImage;
 class UMaterialInstanceDynamic;
 class UTexture2D;
+class FMjCameraFeedRebindsAfterRestart;
 
 /**
  * @class UMjCameraFeedEntry
@@ -46,7 +47,8 @@ class UTexture2D;
  *   MyVerticalBox->AddChildToVerticalBox(Entry);
  *
  * The owning widget should call UpdateFeed() each tick and UnbindCamera() before
- * switching the articulation selection, so streaming is cleanly disabled on old cameras.
+ * switching articulation selection. Binding and unbinding affect only the
+ * dashboard brush; camera lifetime is controlled by UMjCamera's master switch.
  */
 UCLASS()
 class URLAB_API UMjCameraFeedEntry : public UUserWidget
@@ -56,14 +58,14 @@ class URLAB_API UMjCameraFeedEntry : public UUserWidget
 public:
 	/**
 	 * @brief Binds this entry to a camera.
-	 *        Enables streaming on the camera, creates a MaterialInstanceDynamic,
+	 *        Creates a MaterialInstanceDynamic,
 	 *        and wires the render target into the FeedImage brush.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
 	void BindToCamera(UMjCamera* InCamera);
 
 	/**
-	 * @brief Disables streaming on the bound camera and clears internal state.
+	 * @brief Clears the dashboard binding without changing camera state.
 	 *        Call this before the entry is removed from the panel.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
@@ -71,14 +73,17 @@ public:
 
 	/**
 	 * @brief Called each tick by the owning widget to keep the image brush valid.
-	 *        Currently a no-op (MID samples the RT automatically), kept for future use.
+	 *        Rebinds the brush when runtime camera toggles recreate the render target.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
 	void UpdateFeed();
 
-	/** @brief Returns the bound camera (for streaming teardown from the owning widget). */
+	/** @brief Returns the camera whose preview is owned by this entry. */
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
 	UMjCamera* GetBoundCamera() const { return BoundCamera; }
+
+	/** @brief Returns the MJCF camera name, or the component name when no MJCF name exists. */
+	static FString GetCameraDisplayName(const UMjCamera* Camera);
 
 protected:
 	/** @brief Camera name label. Must exist in the UMG Blueprint. */
@@ -90,6 +95,8 @@ protected:
 	UImage* FeedImage;
 
 private:
+	friend class FMjCameraFeedRebindsAfterRestart;
+
 	/** @brief (Re-)applies the FSlateBrush to FeedImage using the current render target. */
 	void RefreshBrush();
 
@@ -108,6 +115,13 @@ private:
 	UPROPERTY(Transient)
 	UTexture2D* DepthPreviewTexture = nullptr;
 
-	/** Scratch buffer reused by the depth CPU readback to avoid per-tick allocation. */
-	TArray<FLinearColor> DepthReadbackScratch;
+	/** Float32 frame copied from the camera's shared asynchronous depth readback. */
+	TArray<float> DepthReadbackScratch;
+
+	/** Sequence of the last depth frame uploaded to the preview texture. */
+	uint64 LastDepthFrameSequence = 0;
+
+	/** Render target generation currently represented by the image brush. */
+	TWeakObjectPtr<UTextureRenderTarget2D> BrushRenderTarget;
+
 };

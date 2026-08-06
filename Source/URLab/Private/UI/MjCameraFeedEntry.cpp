@@ -31,17 +31,33 @@
 #include "Styling/SlateTypes.h"
 #include "Fonts/SlateFontInfo.h"
 
+FString UMjCameraFeedEntry::GetCameraDisplayName(const UMjCamera* Camera)
+{
+	if (!Camera)
+		return FString();
+
+	FString CameraName = Camera->GetMjName();
+	if (CameraName.IsEmpty())
+		CameraName = Camera->GetName();
+	return CameraName;
+}
+
 void UMjCameraFeedEntry::BindToCamera(UMjCamera* InCamera)
 {
 	if (!InCamera)
 		return;
-	BoundCamera = InCamera;
 
-	InCamera->SetStreamingEnabled(true);
+	if (BoundCamera && BoundCamera != InCamera)
+		UnbindCamera();
+	BoundCamera = InCamera;
+	DepthReadbackScratch.Reset();
+	LastDepthFrameSequence = 0;
+	DepthPreviewTexture = nullptr;
+	BrushRenderTarget.Reset();
 
 	if (CameraNameText)
 	{
-		CameraNameText->SetText(FText::FromString(InCamera->MjName));
+		CameraNameText->SetText(FText::FromString(GetCameraDisplayName(InCamera)));
 		FSlateFontInfo FontInfo = CameraNameText->GetFont();
 		FontInfo.Size = 12;
 		FontInfo.TypefaceFontName = TEXT("Bold");
@@ -76,9 +92,16 @@ void UMjCameraFeedEntry::RefreshBrush()
 			|| DepthPreviewTexture->GetSizeX() != BoundCamera->resolution[0]
 			|| DepthPreviewTexture->GetSizeY() != BoundCamera->resolution[1])
 		{
+			TArray64<uint8> InitialPixels;
+			InitialPixels.SetNumZeroed(
+				static_cast<int64>(BoundCamera->resolution[0])
+				* static_cast<int64>(BoundCamera->resolution[1]) * 4);
+			for (int64 Pixel = 0; Pixel < InitialPixels.Num() / 4; ++Pixel)
+				InitialPixels[Pixel * 4 + 3] = 255;
+
 			DepthPreviewTexture = UTexture2D::CreateTransient(
 				BoundCamera->resolution[0], BoundCamera->resolution[1], PF_B8G8R8A8,
-				TEXT("URLabDepthPreview"));
+				NAME_None, InitialPixels);
 			DepthPreviewTexture->CompressionSettings = TC_VectorDisplacementmap;
 			DepthPreviewTexture->SRGB = false;
 			DepthPreviewTexture->UpdateResource();
@@ -99,6 +122,7 @@ void UMjCameraFeedEntry::RefreshBrush()
 	Brush.Tiling = ESlateBrushTileType::NoTile;
 	Brush.ImageSize = FVector2D(W, H);
 	FeedImage->SetBrush(Brush);
+	BrushRenderTarget = RT;
 
 	UE_LOG(LogURLab, Log,
 		TEXT("[MjCameraFeedEntry] Brush set: '%s' mode=%s RT=%dx%d display=%.0fx%.0f"),
@@ -114,13 +138,10 @@ void UMjCameraFeedEntry::UpdateDepthPreview()
 	if (!RT)
 		return;
 
-	FTextureRenderTargetResource* Res = RT->GameThread_GetRenderTargetResource();
-	if (!Res)
-		return;
-
-	// Read the depth RT into FLinearColor pixels. The R channel holds linear
-	// scene depth in centimetres (Unreal's world units).
-	if (!Res->ReadLinearColorPixels(DepthReadbackScratch))
+	// Reuse the camera's native float32 asynchronous readback. A separate
+	// snapshot keeps the dashboard from consuming the bridge-facing frame.
+	if (!BoundCamera->CopyLatestFloatPixels(
+			DepthReadbackScratch, LastDepthFrameSequence))
 		return;
 
 	const int32 SizeX = RT->SizeX;
@@ -137,7 +158,7 @@ void UMjCameraFeedEntry::UpdateDepthPreview()
 	uint8* Dst = (uint8*)Mip.BulkData.Lock(LOCK_READ_WRITE);
 	for (int32 i = 0; i < DepthReadbackScratch.Num(); ++i)
 	{
-		const float Depth = DepthReadbackScratch[i].R;
+		const float Depth = DepthReadbackScratch[i];
 		const float Norm = FMath::Clamp((Depth - Near) * InvRange, 0.0f, 1.0f);
 		const uint8 Gray = (uint8)FMath::RoundToInt(Norm * 255.0f);
 		Dst[i * 4 + 0] = Gray; // B
@@ -153,22 +174,35 @@ void UMjCameraFeedEntry::UnbindCamera()
 {
 	if (BoundCamera)
 	{
-		BoundCamera->SetStreamingEnabled(false);
 		BoundCamera = nullptr;
 	}
 	FeedMID = nullptr;
 	DepthPreviewTexture = nullptr;
 	DepthReadbackScratch.Reset();
+	LastDepthFrameSequence = 0;
+	BrushRenderTarget.Reset();
 	if (FeedImage)
 		FeedImage->SetBrush(FSlateBrush());
 }
 
 void UMjCameraFeedEntry::UpdateFeed()
 {
-	if (!BoundCamera || !FeedImage || !BoundCamera->RenderTarget)
+	if (!BoundCamera || !FeedImage)
 		return;
 
-	if (!FeedImage->GetBrush().GetResourceObject())
+	if (!BoundCamera->RenderTarget)
+	{
+		if (BrushRenderTarget.IsValid()
+			|| FeedImage->GetBrush().GetResourceObject())
+		{
+			FeedImage->SetBrush(FSlateBrush());
+			BrushRenderTarget.Reset();
+		}
+		return;
+	}
+
+	if (BrushRenderTarget.Get() != BoundCamera->RenderTarget
+		|| !FeedImage->GetBrush().GetResourceObject())
 	{
 		RefreshBrush();
 	}

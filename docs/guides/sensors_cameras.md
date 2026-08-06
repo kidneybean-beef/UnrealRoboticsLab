@@ -52,14 +52,21 @@ For `Depth`, also set `DepthNearCm` (default 10) and `DepthFarCm` (default 10000
     `CaptureMode` is read when streaming starts. To change the mode of a camera that is already running, toggle streaming off and on:
 
     ```cpp
-    Cam->SetStreamingEnabled(false);
+    Cam->SetCameraEnabled(false);
     Cam->CaptureMode = EMjCameraMode::Depth;
-    Cam->SetStreamingEnabled(true);
+    Cam->SetCameraEnabled(true);
     ```
 
 ### Previewing and streaming
 
-The dashboard's camera panel shows every camera on the selected articulation, each rendering its configured mode live, with no extra setup. See [Simulate Dashboard](dashboard.md).
+`Start Enabled` controls whether each camera begins capturing when simulation
+starts. Disable cameras that are not needed by default: an off camera releases
+its render target and performs no scene capture or GPU readback.
+
+The dashboard's camera panel shows every camera on the selected articulation.
+Use the toggle above a feed to start or stop that camera during simulation.
+Camera names and toggles follow the selected articulation, so the same UI works
+for any robot and camera naming scheme. See [Simulate Dashboard](dashboard.md).
 
 For headless or full-framerate capture, stream frames to Python over the bridge. Each camera can broadcast over ZMQ or shared memory; the consumer interprets the bytes per the camera's mode (RGBA for `Real`, float32 centimetres for `Depth`, BGRA tint for the segmentation modes). See [Python Policies](../python/policies.md) and the [bridge protocol](../reference/protocol.md).
 

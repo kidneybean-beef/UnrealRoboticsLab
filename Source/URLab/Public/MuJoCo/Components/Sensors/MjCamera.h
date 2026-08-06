@@ -34,6 +34,9 @@
 #include <atomic>
 #include "MjCamera.generated.h"
 
+class FMjTextureReadback;
+class FMjCameraSegRecoversFromEarlyEmptyPool;
+
 /**
  * @class FCameraZmqWorker
  * @brief Background thread for publishing high-bandwidth camera frames via ZeroMQ.
@@ -65,6 +68,7 @@ private:
 
 	void* ZmqContext = nullptr;
 	void* ZmqPublisher = nullptr;
+	FEvent* WorkEvent = nullptr;
 
 	FThreadSafeBool bStopThread;
 	// Two queues -- one per pixel format. Real / seg cameras drive the
@@ -218,6 +222,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming")
 	float StreamingBoost = 1.0f;
 
+	/** @brief Maximum scene capture and GPU readback rate while streaming.
+	 *  The actual rate may be lower when the game or GPU cannot keep up. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming",
+		meta = (ClampMin = "1.0", UIMin = "1.0", UIMax = "120.0"))
+	float CaptureRateHz = 30.0f;
+
+	/** Whether this camera starts capturing when simulation begins. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming")
+	bool bStartEnabled = true;
+
 	// ---- Capture Components ----
 
 	/** @brief The underlying SceneCaptureComponent2D. Capture is disabled by default. */
@@ -255,16 +269,23 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Camera")
 	void SetStreamingEnabled(bool bEnable);
 
-	/** @brief Returns true once SetStreamingEnabled(true) has set up the
-	 *  RT and the capture component. Cheap, lock-free read intended for
-	 *  best-effort gating from the bridge worker thread (a stale read is
-	 *  benign — at worst we marshal an extra idempotent
-	 *  SetStreamingEnabled to the game thread). */
+	/** Master runtime switch. Disabling releases rendering and readback resources. */
+	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Camera")
+	void SetCameraEnabled(bool bEnable);
+
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	bool IsCameraEnabled() const { return bCameraEnabled; }
+
+	/** @brief Configures network publisher transports without changing the
+	 *  camera master switch. */
+	void SetBroadcastEnabled(bool bEnableZmq, bool bEnableShm);
+
+	/** @brief Returns true once capture resources are active. */
 	bool IsStreamingActive() const { return bStreamingEnabled; }
 
 	/**
 	 * @brief Enqueues a non-blocking asynchronous GPU→CPU pixel readback.
-	 *        No-op if streaming is not enabled or a readback is already in flight.
+	 *        No-op if streaming is not enabled or all pipeline slots are occupied.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Camera")
 	void RequestReadback();
@@ -286,6 +307,10 @@ public:
 	 *  float32 pixels in row-major (h, w) order. Empty if Depth readback
 	 *  isn't ready or the camera isn't in Depth mode. */
 	TArray<float> ConsumeFloatPixels();
+
+	/** Copies the latest completed depth frame without consuming the bridge-facing
+	 *  frame. Returns false when no newer frame is available. */
+	bool CopyLatestFloatPixels(TArray<float>& OutPixels, uint64& InOutSequence);
 
 	/**
 	 * @brief Returns the ZMQ endpoint actually bound (may differ from ZmqEndpoint if auto-incremented).
@@ -321,44 +346,40 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
+	friend class FMjCameraSegRecoversFromEarlyEmptyPool;
+
 	// ---- Internal helpers ----
 	void SetupRenderTarget();
 	void RegisterWithStreamingManager();
+	void PollReadbackCompletion();
+	void CancelPendingReadbacks();
+	void DrainPendingReadbacks();
+	void EnsureBroadcastWorkers();
+	void StopBroadcastWorkers(bool bStopZmq, bool bStopShm);
+	void RefreshSegmentationPool();
+	void TryRefreshPendingSegmentationPool();
 
 	/** Refresh HiddenComponents from live seg pools so a late-starting seg
 	 *  camera doesn't contaminate an already-streaming RGB/Depth capture. */
 	void RefreshHiddenComponentsFromSegPools();
 
 	// ---- Readback state ----
-	// CaptureMode picks which Pending/Ready pair is used: BGRA8 (Real /
-	// SemSeg / InstanceSeg) drives PendingPixels/ReadyPixels, Depth
-	// drives PendingFloatPixels/ReadyFloatPixels. Only one mode is in
-	// flight at a time.
-	//
-	// Pending* is the render-thread destination. RequestReadback
-	// Emplaces a fresh TArray, SetNumUninitialized's it, and enqueues a
-	// render command capturing a pointer into it. The render thread
-	// writes to that pointer. Only the game thread touches Pending*,
-	// and only RequestReadback (gated by !bReadbackPending) and
-	// TickComponent's fence-complete handler do so, so the captured
-	// pointer stays valid until the fence completes.
-	//
-	// Ready* is the consumer-facing buffer. TickComponent moves
-	// Pending* into Ready* once the fence completes (workers PushFrame
-	// a copy first). ConsumePixels / ConsumeFloatPixels move out of
-	// Ready*. FrameLock serialises Ready* access between the game
-	// thread (move-in) and the bridge worker thread (move-out).
+	// PendingReadbacks owns stable records while their GPU staging copies
+	// are active. Completed frames move into the latest-frame Ready* buffers.
 	FCriticalSection FrameLock;
-	TOptional<TArray<FColor>> PendingPixels;
-	TOptional<TArray<float>> PendingFloatPixels;
 	TOptional<TArray<FColor>> ReadyPixels;
 	TOptional<TArray<float>> ReadyFloatPixels;
-	FRenderCommandFence ReadbackFence;
-	bool bReadbackPending = false;
+	TArray<float> LatestFloatPixels;
+	uint64 FloatFrameSequence = 0;
 	bool bReadbackComplete = false;
+	static constexpr int32 ReadbackPipelineCapacity = 3;
+	TArray<FMjTextureReadback*> PendingReadbacks;
 
 	// ---- Streaming state ----
 	bool bStreamingEnabled = false;
+	bool bCameraEnabled = false;
+	bool bSegPoolRefreshPending = false;
+	float CaptureAccumulatorSeconds = 0.0f;
 
 	// ---- ZMQ Worker ----
 	FCameraZmqWorker* ZmqWorker = nullptr;

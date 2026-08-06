@@ -24,10 +24,12 @@
 #include "MuJoCo/Components/Sensors/CameraShmWriter.h"
 #include "MuJoCo/Core/AMjManager.h"
 #include "MuJoCo/Core/MjDebugVisualizer.h"
+#include "MuJoCo/Core/MjPhysicsEngine.h"
 #include "Transport/NetworkManager.h"
 #include "Transport/ShmPublishTransport.h" // ResolveSessionDir
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Engine/PostProcessVolume.h"
 #include "EngineUtils.h"
 #include "MuJoCo/Utils/MjUtils.h"
@@ -37,10 +39,251 @@
 #include "ContentStreaming.h"
 #include "XmlNode.h"
 #include "RHICommandList.h"
+#include "RHIGPUReadback.h"
+#include "RenderGraphBuilder.h"
+#include "RenderGraphUtils.h"
+#include "RenderTargetPool.h"
+#include "RenderingThread.h"
 #include "Utils/URLabLogging.h"
 #include "MuJoCo/Core/MjArticulation.h"
 #include "MuJoCo/Utils/MjOrientationUtils.h"
 #include "zmq.h"
+
+static TAutoConsoleVariable<int32> CVarURLabCameraGpuReadback(
+	TEXT("urlab.Camera.GPUReadback"),
+	1,
+	TEXT("Controls URLab camera GPU-to-CPU readback without disabling scene capture.\n")
+	TEXT(" 0: Disable readback (diagnostic; previews still render, external frames stop)\n")
+	TEXT(" 1: Enable readback (default)"),
+	ECVF_Default);
+
+/**
+ * Asynchronous raw GPU readback for BGRA8 and float32 camera targets.
+ *
+ * FRHIGPUTextureReadback keeps copies in GPU staging resources until they are
+ * ready, avoiding the render-thread serialization imposed by ReadSurfaceData.
+ */
+class FMjTextureReadback
+{
+public:
+	explicit FMjTextureReadback(bool bInFloatPixels)
+		: bFloatPixels(bInFloatPixels)
+	{
+	}
+
+	~FMjTextureReadback()
+	{
+		check(IsInRenderingThread());
+	}
+
+	void Start(FTextureRHIRef SourceTexture, FIntPoint InSize)
+	{
+		check(IsInGameThread());
+		check(!bStartedOnRenderThread);
+		Size = InSize;
+
+		FMjTextureReadback* Readback = this;
+		PendingRenderCommands++;
+		ENQUEUE_RENDER_COMMAND(MjTextureReadbackStart)(
+			[Readback, SourceTexture = MoveTemp(SourceTexture)](
+				FRHICommandListImmediate& RHICmdList) mutable {
+				Readback->GpuReadback =
+					MakeUnique<FRHIGPUTextureReadback>(TEXT("MjCameraTextureReadback"));
+
+				FRDGBuilder GraphBuilder(
+					RHICmdList,
+					RDG_EVENT_NAME("URLabCameraReadback"));
+				FRDGTextureRef SourceTextureRef =
+					GraphBuilder.RegisterExternalTexture(
+						CreateRenderTarget(
+							SourceTexture,
+							TEXT("URLabCameraReadbackSource")));
+				AddEnqueueCopyPass(
+					GraphBuilder,
+					Readback->GpuReadback.Get(),
+					SourceTextureRef,
+					FResolveRect(0, 0, Readback->Size.X, Readback->Size.Y));
+
+				// SceneCapture and Slate both consume this texture as an SRV.
+				// Match SceneCaptureRendering.cpp, which returns capture
+				// outputs to SRVMask after rendering.
+				GraphBuilder.SetTextureAccessFinal(
+					SourceTextureRef,
+					ERHIAccess::SRVMask);
+				GraphBuilder.Execute();
+
+				Readback->bStartedOnRenderThread = true;
+				Readback->PendingRenderCommands--;
+			});
+	}
+
+	bool CheckAndUpdate()
+	{
+		check(IsInGameThread());
+		if (bFinishedOnRenderThread)
+		{
+			return true;
+		}
+		if (bFinishQueued)
+		{
+			return false;
+		}
+
+		// FRHIGPUMemoryReadback::IsReady is designed for asynchronous polling
+		// (Pixel Capture also calls it off the render thread). Poll the atomic
+		// fence state directly instead of enqueueing one render command per
+		// pending slot on every camera tick.
+		if (!bStartedOnRenderThread || !GpuReadback || !GpuReadback->IsReady())
+		{
+			return false;
+		}
+
+		if (bFinishQueued.exchange(true))
+		{
+			return false;
+		}
+
+		FMjTextureReadback* Readback = this;
+		PendingRenderCommands++;
+		ENQUEUE_RENDER_COMMAND(MjTextureReadbackFinish)(
+			[Readback](FRHICommandListImmediate& RHICmdList) {
+				if (!Readback->bFinishedOnRenderThread)
+				{
+					Readback->Finish_RenderThread();
+				}
+				Readback->PendingRenderCommands--;
+			});
+		return false;
+	}
+
+	TArray<FColor> TakeColorResults()
+	{
+		check(IsInGameThread());
+		check(bFinishedOnRenderThread);
+		check(!bFloatPixels);
+		return MoveTemp(ColorResults);
+	}
+
+	TArray<float> TakeFloatResults()
+	{
+		check(IsInGameThread());
+		check(bFinishedOnRenderThread);
+		check(bFloatPixels);
+		return MoveTemp(FloatResults);
+	}
+
+	bool HasFloatPixels() const
+	{
+		return bFloatPixels;
+	}
+
+	void QueueDeletion()
+	{
+		check(IsInGameThread());
+		check(bFinishedOnRenderThread);
+		QueueDeletion_RenderThread();
+	}
+
+	void Cancel()
+	{
+		check(IsInGameThread());
+		bCancelled = true;
+	}
+
+	bool IsCancelled() const
+	{
+		return bCancelled;
+	}
+
+	void ForceFinishAndSelfDestruct()
+	{
+		check(IsInGameThread());
+		bCancelled = true;
+		FMjTextureReadback* Readback = this;
+		PendingRenderCommands++;
+		ENQUEUE_RENDER_COMMAND(MjTextureReadbackForceFinish)(
+			[Readback](FRHICommandListImmediate& RHICmdList) {
+				check(Readback->PendingRenderCommands == 1);
+				if (Readback->bStartedOnRenderThread
+					&& !Readback->bFinishedOnRenderThread)
+				{
+					Readback->Finish_RenderThread();
+				}
+				delete Readback;
+			});
+	}
+
+private:
+	void Finish_RenderThread()
+	{
+		check(IsInRenderingThread());
+		check(GpuReadback);
+
+		int32 RowPitchInPixels = 0;
+		int32 BufferHeight = 0;
+		const void* SourceData =
+			GpuReadback->Lock(RowPitchInPixels, &BufferHeight);
+		check(SourceData);
+		check(RowPitchInPixels >= Size.X);
+		check(BufferHeight >= Size.Y);
+
+		if (!bCancelled)
+		{
+			if (bFloatPixels)
+			{
+				FloatResults.SetNumUninitialized(Size.X * Size.Y);
+				const float* Source = static_cast<const float*>(SourceData);
+				float* Destination = FloatResults.GetData();
+				for (int32 Y = 0; Y < Size.Y; ++Y)
+				{
+					FMemory::Memcpy(
+						Destination + Y * Size.X,
+						Source + Y * RowPitchInPixels,
+						Size.X * sizeof(float));
+				}
+			}
+			else
+			{
+				ColorResults.SetNumUninitialized(Size.X * Size.Y);
+				const FColor* Source = static_cast<const FColor*>(SourceData);
+				FColor* Destination = ColorResults.GetData();
+				for (int32 Y = 0; Y < Size.Y; ++Y)
+				{
+					FMemory::Memcpy(
+						Destination + Y * Size.X,
+						Source + Y * RowPitchInPixels,
+						Size.X * sizeof(FColor));
+				}
+			}
+		}
+
+		GpuReadback->Unlock();
+		GpuReadback.Reset();
+		bFinishedOnRenderThread = true;
+	}
+
+	void QueueDeletion_RenderThread()
+	{
+		FMjTextureReadback* Readback = this;
+		PendingRenderCommands++;
+		ENQUEUE_RENDER_COMMAND(MjTextureReadbackDelete)(
+			[Readback](FRHICommandListImmediate& RHICmdList) {
+				check(Readback->PendingRenderCommands == 1);
+				delete Readback;
+			});
+	}
+
+	std::atomic_int PendingRenderCommands{0};
+	std::atomic_bool bCancelled{false};
+	std::atomic_bool bStartedOnRenderThread{false};
+	std::atomic_bool bFinishedOnRenderThread{false};
+	std::atomic_bool bFinishQueued{false};
+	const bool bFloatPixels;
+	TUniquePtr<FRHIGPUTextureReadback> GpuReadback;
+	FIntPoint Size = FIntPoint::ZeroValue;
+	TArray<FColor> ColorResults;
+	TArray<float> FloatResults;
+};
 
 // ---------------------------------------------------------------------------
 // FCameraZmqWorker
@@ -52,11 +295,17 @@ FCameraZmqWorker::FCameraZmqWorker(const FString& InEndpoint, const FString& InT
 	: RequestedEndpoint(InEndpoint), Topic(InTopic), resolution(InRes), bStopThread(false)
 {
 	BoundEndpoint = RequestedEndpoint;
+	WorkEvent = FPlatformProcess::GetSynchEventFromPool(/*bIsManualReset=*/false);
 }
 
 FCameraZmqWorker::~FCameraZmqWorker()
 {
 	Stop();
+	if (WorkEvent)
+	{
+		FPlatformProcess::ReturnSynchEventToPool(WorkEvent);
+		WorkEvent = nullptr;
+	}
 }
 
 bool FCameraZmqWorker::Init()
@@ -85,10 +334,26 @@ bool FCameraZmqWorker::Init()
 		}
 	}
 
+	auto IsReservedURLabPort = [](int32 CandidatePort) {
+		return CandidatePort == 5555
+			|| CandidatePort == 5556
+			|| CandidatePort == 5557
+			|| CandidatePort == 5559;
+	};
+
 	int rc = -1;
-	for (int i = 0; i < 10; ++i)
+	int32 CandidatePort = Port;
+	for (int32 Attempt = 0; Attempt < 10;)
 	{
-		TryEndpoint = FString::Printf(TEXT("%s%d"), *BaseAddr, Port + i);
+		if (IsReservedURLabPort(CandidatePort))
+		{
+			++CandidatePort;
+			continue;
+		}
+
+		TryEndpoint = FString::Printf(TEXT("%s%d"), *BaseAddr, CandidatePort);
+		++CandidatePort;
+		++Attempt;
 		rc = zmq_bind(ZmqPublisher, TCHAR_TO_UTF8(*TryEndpoint));
 		if (rc == 0)
 		{
@@ -145,7 +410,7 @@ uint32 FCameraZmqWorker::Run()
 
 		if (!bSent)
 		{
-			FPlatformProcess::Sleep(0.002f);
+			WorkEvent->Wait();
 		}
 	}
 	return 0;
@@ -154,6 +419,10 @@ uint32 FCameraZmqWorker::Run()
 void FCameraZmqWorker::Stop()
 {
 	bStopThread = true;
+	if (WorkEvent)
+	{
+		WorkEvent->Trigger();
+	}
 }
 
 void FCameraZmqWorker::Exit()
@@ -176,11 +445,13 @@ void FCameraZmqWorker::PushFrame(const TArray<FColor>& FrameData)
 	// queue grows. TQueue lacks a cheap Count(), so don't try to drop
 	// here.
 	FrameQueue.Enqueue(FrameData);
+	WorkEvent->Trigger();
 }
 
 void FCameraZmqWorker::PushFrame(const TArray<float>& FrameData)
 {
 	FloatFrameQueue.Enqueue(FrameData);
+	WorkEvent->Trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -292,10 +563,11 @@ void UMjCamera::BeginPlay()
 		}
 	}
 
-	if (bEnableZmqBroadcast)
-	{
-		SetStreamingEnabled(true);
-	}
+	SetCameraEnabled(bStartEnabled);
+
+	// Bind configured transports even when capture starts disabled. External
+	// subscribers can then keep one stable endpoint across runtime toggles.
+	EnsureBroadcastWorkers();
 }
 
 void UMjCamera::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -306,23 +578,9 @@ void UMjCamera::EndPlay(const EEndPlayReason::Type EndPlayReason)
 			Manager->NetworkManager->UnregisterCamera(this);
 	}
 
-	if (WorkerThread)
-	{
-		WorkerThread->Kill(true);
-		delete WorkerThread;
-		WorkerThread = nullptr;
-	}
-	if (ZmqWorker)
-	{
-		delete ZmqWorker;
-		ZmqWorker = nullptr;
-	}
-
-	// Make sure we stop rendering when the actor is torn down
-	if (bStreamingEnabled)
-	{
-		SetStreamingEnabled(false);
-	}
+	SetCameraEnabled(false);
+	DrainPendingReadbacks();
+	SetBroadcastEnabled(false, false);
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -331,67 +589,121 @@ void UMjCamera::TickComponent(float DeltaTime, ELevelTick TickType,
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
+	PollReadbackCompletion();
+
 	if (bStreamingEnabled && CaptureComponent && CaptureComponent->TextureTarget)
 	{
+		TryRefreshPendingSegmentationPool();
+
 		// Register this viewpoint with the streaming manager every tick
 		// (IStreamingManager uses timeout-based decay).
 		RegisterWithStreamingManager();
 
-		// Non-seg cameras re-sync their HiddenComponents each tick so siblings
-		// spawned by a late-starting seg camera don't leak into this capture.
-		if (!IsSegMode(CaptureMode))
+		const float CaptureInterval = 1.0f / FMath::Max(CaptureRateHz, 1.0f);
+		CaptureAccumulatorSeconds += FMath::Max(DeltaTime, 0.0f);
+		if (CaptureAccumulatorSeconds >= CaptureInterval)
 		{
-			RefreshHiddenComponentsFromSegPools();
+			// Preserve only the fractional remainder and issue at most one
+			// capture per tick. RequestReadback drops the CPU copy when all
+			// staging slots are occupied; rendering itself never waits.
+			CaptureAccumulatorSeconds = FMath::Fmod(
+				CaptureAccumulatorSeconds, CaptureInterval);
+
+			// Non-seg cameras re-sync their hidden components at capture time so
+			// late-starting segmentation cameras do not leak into RGB or depth.
+			if (!IsSegMode(CaptureMode))
+			{
+				RefreshHiddenComponentsFromSegPools();
+			}
+
+			CaptureComponent->CaptureScene();
+			RequestReadback();
+		}
+	}
+}
+
+void UMjCamera::PollReadbackCompletion()
+{
+	check(IsInGameThread());
+
+	for (int32 Index = 0; Index < PendingReadbacks.Num();)
+	{
+		FMjTextureReadback* Readback = PendingReadbacks[Index];
+		if (!Readback->CheckAndUpdate())
+		{
+			++Index;
+			continue;
 		}
 
-		// bCaptureEveryFrame (set by SetStreamingEnabled) drives the per-tick
-		// capture. Calling CaptureScene() again here is redundant — UE warns
-		// "Scene capture with bCaptureEveryFrame enabled was told to update —
-		// major inefficiency", and under sustained render pressure the doubled
-		// command submission can leave RHI frame breadcrumbs unbalanced.
-	}
-
-	// Check if an in-flight readback has completed. After the fence,
-	// copy the buffer to the always-on workers, then move it into
-	// Ready* for the bridge consumer. Pending* is left empty so the
-	// next RequestReadback can Emplace fresh without disturbing data
-	// the bridge is about to MoveTemp.
-	if (bReadbackPending && ReadbackFence.IsFenceComplete())
-	{
-		bReadbackPending = false;
-		if (PendingPixels.IsSet())
+		const bool bCancelled = Readback->IsCancelled();
+		if (bCancelled)
 		{
+			// The GPU copy has completed, so its staging texture and fence can
+			// now be destroyed without racing Vulkan submission.
+		}
+		else if (Readback->HasFloatPixels())
+		{
+			TArray<float> Pixels = Readback->TakeFloatResults();
 			if (bEnableZmqBroadcast && ZmqWorker)
-				ZmqWorker->PushFrame(PendingPixels.GetValue());
+				ZmqWorker->PushFrame(Pixels);
 			if (bEnableShmBroadcast && ShmWriter)
-				ShmWriter->PushFrame(PendingPixels.GetValue());
+				ShmWriter->PushFrame(Pixels);
 			{
 				FScopeLock Lock(&FrameLock);
-				ReadyPixels.Emplace(MoveTemp(PendingPixels.GetValue()));
+				LatestFloatPixels = Pixels;
+				++FloatFrameSequence;
+				ReadyFloatPixels.Emplace(MoveTemp(Pixels));
 			}
-			PendingPixels.Reset();
 		}
-		if (PendingFloatPixels.IsSet())
+		else
 		{
+			TArray<FColor> Pixels = Readback->TakeColorResults();
 			if (bEnableZmqBroadcast && ZmqWorker)
-				ZmqWorker->PushFrame(PendingFloatPixels.GetValue());
+				ZmqWorker->PushFrame(Pixels);
 			if (bEnableShmBroadcast && ShmWriter)
-				ShmWriter->PushFrame(PendingFloatPixels.GetValue());
+				ShmWriter->PushFrame(Pixels);
 			{
 				FScopeLock Lock(&FrameLock);
-				ReadyFloatPixels.Emplace(MoveTemp(PendingFloatPixels.GetValue()));
+				ReadyPixels.Emplace(MoveTemp(Pixels));
 			}
-			PendingFloatPixels.Reset();
 		}
-		bReadbackComplete = true;
+
+		Readback->QueueDeletion();
+		PendingReadbacks.RemoveAt(Index);
+		if (!bCancelled)
+		{
+			bReadbackComplete = true;
+		}
+	}
+}
+
+void UMjCamera::CancelPendingReadbacks()
+{
+	check(IsInGameThread());
+	for (FMjTextureReadback* Readback : PendingReadbacks)
+	{
+		Readback->Cancel();
+	}
+}
+
+void UMjCamera::DrainPendingReadbacks()
+{
+	check(IsInGameThread());
+	if (PendingReadbacks.IsEmpty())
+	{
+		return;
 	}
 
-	// Always refresh PendingPixels while streaming; include_cameras consumes it
-	// without enabling ZMQ/SHM broadcast (those flags only gate the workers below).
-	if (bStreamingEnabled && !bReadbackPending)
+	// Submit all capture/copy/check commands before forcing completion. This
+	// gives Vulkan readback fences valid submission sync points before Lock()
+	// waits on them during final component teardown.
+	FlushRenderingCommands();
+	for (FMjTextureReadback* Readback : PendingReadbacks)
 	{
-		RequestReadback();
+		Readback->ForceFinishAndSelfDestruct();
 	}
+	PendingReadbacks.Reset();
+	FlushRenderingCommands();
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +793,53 @@ void UMjCamera::RefreshHiddenComponentsFromSegPools()
 		CaptureComponent->HiddenComponents.Add(P);
 }
 
+void UMjCamera::RefreshSegmentationPool()
+{
+	if (!CaptureComponent || !IsSegMode(CaptureMode))
+		return;
+
+	if (UMjDebugVisualizer* Viz = FindDebugVisualizer(GetWorld()))
+	{
+		TArray<UPrimitiveComponent*> Siblings;
+		Viz->AcquireSegPool(CaptureMode, this, Siblings);
+
+		CaptureComponent->ShowOnlyComponents.Reset();
+		CaptureComponent->ShowOnlyComponents.Reserve(Siblings.Num());
+		for (UPrimitiveComponent* Sibling : Siblings)
+		{
+			CaptureComponent->ShowOnlyComponents.Add(Sibling);
+		}
+		UE_LOG(LogURLabImport, Log,
+			TEXT("[MjCamera] '%s' seg mode: acquired %d sibling(s) into ShowOnlyComponents."),
+			*MjName, Siblings.Num());
+	}
+	else
+	{
+		UE_LOG(LogURLabImport, Warning,
+			TEXT("[MjCamera] '%s' seg mode requested but no DebugVisualizer found — seg cam will show nothing."),
+			*MjName);
+	}
+}
+
+void UMjCamera::TryRefreshPendingSegmentationPool()
+{
+	if (!bSegPoolRefreshPending || !IsSegMode(CaptureMode))
+		return;
+
+	UMjDebugVisualizer* Visualizer = FindDebugVisualizer(GetWorld());
+	AAMjManager* Manager = Visualizer
+		? Cast<AAMjManager>(Visualizer->GetOwner())
+		: nullptr;
+	if (!Manager || !Manager->PhysicsEngine
+		|| !Manager->PhysicsEngine->GetModel())
+	{
+		return;
+	}
+
+	RefreshSegmentationPool();
+	bSegPoolRefreshPending = false;
+}
+
 void UMjCamera::RegisterWithStreamingManager()
 {
 	// Register as an active viewpoint so textures stream for the camera's frustum
@@ -500,6 +859,83 @@ void UMjCamera::RegisterWithStreamingManager()
 		GetOwner());
 }
 
+void UMjCamera::EnsureBroadcastWorkers()
+{
+	if (bEnableZmqBroadcast && !ZmqWorker)
+	{
+		AMjArticulation* Articulation = Cast<AMjArticulation>(GetOwner());
+		const FString Prefix = Articulation
+			? Articulation->GetName()
+			: (GetOwner() ? GetOwner()->GetName() : TEXT("unknown"));
+		const FString Topic = FString::Printf(
+			TEXT("%s/camera/%s"), *Prefix, *GetName());
+		const FIntPoint Res(
+			resolution.Num() > 0 ? resolution[0] : 0,
+			resolution.Num() > 1 ? resolution[1] : 0);
+		ZmqWorker = new FCameraZmqWorker(ZmqEndpoint, Topic, Res);
+		WorkerThread = FRunnableThread::Create(
+			ZmqWorker, TEXT("CameraZmqWorkerThread"), 0, TPri_BelowNormal);
+	}
+
+	if (bEnableShmBroadcast && !ShmWriter)
+	{
+		AMjArticulation* Articulation = Cast<AMjArticulation>(GetOwner());
+		const FString Prefix = Articulation
+			? Articulation->GetName()
+			: (GetOwner() ? GetOwner()->GetName() : TEXT("unknown"));
+		const FString Dir =
+			UURLabShmPublishTransport::ResolveSessionDir(TEXT("live"));
+		IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
+		const FString FullPath = FPaths::Combine(
+			Dir,
+			FString::Printf(TEXT("cam_%s_%s.shm"), *Prefix, *GetName()));
+		const FIntPoint ShmRes(
+			resolution.Num() > 0 ? resolution[0] : 0,
+			resolution.Num() > 1 ? resolution[1] : 0);
+		ShmWriter = new FCameraShmWriter();
+		if (!ShmWriter->Open(FullPath, ShmRes))
+		{
+			delete ShmWriter;
+			ShmWriter = nullptr;
+		}
+		else
+		{
+			UE_LOG(LogURLabNet, Log,
+				TEXT("[MjCamera] '%s' SHM broadcast at %s"),
+				*MjName, *FullPath);
+		}
+	}
+}
+
+void UMjCamera::StopBroadcastWorkers(bool bStopZmq, bool bStopShm)
+{
+	if (bStopZmq)
+	{
+		if (ZmqWorker)
+		{
+			ZmqEndpoint = ZmqWorker->GetBoundEndpoint();
+		}
+		if (WorkerThread)
+		{
+			WorkerThread->Kill(true);
+			delete WorkerThread;
+			WorkerThread = nullptr;
+		}
+		if (ZmqWorker)
+		{
+			delete ZmqWorker;
+			ZmqWorker = nullptr;
+		}
+	}
+
+	if (bStopShm && ShmWriter)
+	{
+		ShmWriter->Close(/*bDeleteFile=*/true);
+		delete ShmWriter;
+		ShmWriter = nullptr;
+	}
+}
+
 void UMjCamera::SetStreamingEnabled(bool bEnable)
 {
 	if (bEnable)
@@ -513,27 +949,9 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 		// ShowOnlyComponents at it. Pool is built lazily on first subscriber.
 		if (IsSegMode(CaptureMode))
 		{
-			if (UMjDebugVisualizer* Viz = FindDebugVisualizer(GetWorld()))
-			{
-				TArray<UPrimitiveComponent*> Siblings;
-				Viz->AcquireSegPool(CaptureMode, this, Siblings);
-
-				CaptureComponent->ShowOnlyComponents.Reset();
-				CaptureComponent->ShowOnlyComponents.Reserve(Siblings.Num());
-				for (UPrimitiveComponent* Sib : Siblings)
-				{
-					CaptureComponent->ShowOnlyComponents.Add(Sib);
-				}
-				UE_LOG(LogURLabImport, Log,
-					TEXT("[MjCamera] '%s' seg mode: acquired %d sibling(s) into ShowOnlyComponents."),
-					*MjName, Siblings.Num());
-			}
-			else
-			{
-				UE_LOG(LogURLabImport, Warning,
-					TEXT("[MjCamera] '%s' seg mode requested but no DebugVisualizer found — seg cam will show nothing."),
-					*MjName);
-			}
+			RefreshSegmentationPool();
+			bSegPoolRefreshPending =
+				CaptureComponent->ShowOnlyComponents.IsEmpty();
 		}
 		else
 		{
@@ -544,47 +962,7 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 			RefreshHiddenComponentsFromSegPools();
 		}
 
-		if (bEnableZmqBroadcast && !ZmqWorker)
-		{
-			AMjArticulation* Articulation = Cast<AMjArticulation>(GetOwner());
-			FString Prefix = Articulation ? Articulation->GetName() : (GetOwner() ? GetOwner()->GetName() : TEXT("unknown"));
-			FString Topic = FString::Printf(TEXT("%s/camera/%s"), *Prefix, *GetName());
-
-			const FIntPoint Res(resolution.Num() > 0 ? resolution[0] : 0,
-				resolution.Num() > 1 ? resolution[1] : 0);
-			ZmqWorker = new FCameraZmqWorker(ZmqEndpoint, Topic, Res);
-			WorkerThread = FRunnableThread::Create(ZmqWorker, TEXT("CameraZmqWorkerThread"), 0, TPri_BelowNormal);
-		}
-
-		// SHM publisher: opens an mmap'd file under the live URLab session
-		// dir. Slot stride is `pixels * 4 bytes` -- works for BGRA8 (Real /
-		// seg modes) and float32 single-channel (Depth) alike.
-		if (bEnableShmBroadcast && !ShmWriter)
-		{
-			AMjArticulation* Articulation = Cast<AMjArticulation>(GetOwner());
-			const FString Prefix = Articulation ? Articulation->GetName()
-												: (GetOwner() ? GetOwner()->GetName() : TEXT("unknown"));
-			const FString Dir = UURLabShmPublishTransport::ResolveSessionDir(TEXT("live"));
-			IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
-			const FString FileName = FString::Printf(
-				TEXT("cam_%s_%s.shm"), *Prefix, *GetName());
-			const FString FullPath = FPaths::Combine(Dir, FileName);
-
-			const FIntPoint ShmRes(resolution.Num() > 0 ? resolution[0] : 0,
-				resolution.Num() > 1 ? resolution[1] : 0);
-			ShmWriter = new FCameraShmWriter();
-			if (!ShmWriter->Open(FullPath, ShmRes))
-			{
-				delete ShmWriter;
-				ShmWriter = nullptr;
-			}
-			else
-			{
-				UE_LOG(LogURLabNet, Log,
-					TEXT("[MjCamera] '%s' SHM broadcast at %s"),
-					*MjName, *FullPath);
-			}
-		}
+		EnsureBroadcastWorkers();
 		if (CaptureComponent)
 		{
 			CaptureComponent->FOVAngle = fovy;
@@ -595,24 +973,21 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 			CaptureComponent->SetVisibility(true);
 			CaptureComponent->SetActive(true);
 			CaptureComponent->bHiddenInGame = false;
-			CaptureComponent->bCaptureEveryFrame = true;
-			CaptureComponent->bCaptureOnMovement = false; // We drive capture manually each tick
+			CaptureComponent->bCaptureEveryFrame = false;
+			CaptureComponent->bCaptureOnMovement = false;
 		}
 		bStreamingEnabled = true;
+		CaptureAccumulatorSeconds = 0.0f;
 		RegisterWithStreamingManager();
-
-		// force an immediate capture so the UI doesn't wait a full tick.
-		// CaptureScene() bypasses the visibility check — it always fires.
-		if (CaptureComponent)
-		{
-			CaptureComponent->CaptureScene();
-		}
 
 		UE_LOG(LogURLabImport, Log, TEXT("[MjCamera] '%s' streaming ENABLED."), *MjName);
 	}
 	else
 	{
 		bStreamingEnabled = false;
+		bSegPoolRefreshPending = false;
+		CaptureAccumulatorSeconds = 0.0f;
+		CancelPendingReadbacks();
 
 		// Release the seg pool first, while CaptureMode still reflects what we subscribed as.
 		if (IsSegMode(CaptureMode))
@@ -638,27 +1013,28 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 		// Drop the RT so the next enable rebuilds it in the current CaptureMode.
 		RenderTarget = nullptr;
 
-		if (WorkerThread)
-		{
-			WorkerThread->Kill(true);
-			delete WorkerThread;
-			WorkerThread = nullptr;
-		}
-		if (ZmqWorker)
-		{
-			delete ZmqWorker;
-			ZmqWorker = nullptr;
-		}
-
-		if (ShmWriter)
-		{
-			ShmWriter->Close(/*bDeleteFile=*/true);
-			delete ShmWriter;
-			ShmWriter = nullptr;
-		}
-
 		UE_LOG(LogURLabImport, Log, TEXT("[MjCamera] '%s' streaming DISABLED."), *MjName);
 	}
+}
+
+void UMjCamera::SetBroadcastEnabled(bool bEnableZmq, bool bEnableShm)
+{
+	const bool bStopZmq = bEnableZmqBroadcast && !bEnableZmq;
+	const bool bStopShm = bEnableShmBroadcast && !bEnableShm;
+	bEnableZmqBroadcast = bEnableZmq;
+	bEnableShmBroadcast = bEnableShm;
+	StopBroadcastWorkers(bStopZmq, bStopShm);
+	EnsureBroadcastWorkers();
+}
+
+void UMjCamera::SetCameraEnabled(bool bEnable)
+{
+	if (bCameraEnabled == bEnable && bStreamingEnabled == bEnable)
+	{
+		return;
+	}
+	bCameraEnabled = bEnable;
+	SetStreamingEnabled(bEnable);
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +1043,10 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 
 void UMjCamera::RequestReadback()
 {
-	if (bReadbackPending || !RenderTarget)
+	if (CVarURLabCameraGpuReadback.GetValueOnGameThread() == 0
+		|| !bStreamingEnabled
+		|| PendingReadbacks.Num() >= ReadbackPipelineCapacity
+		|| !RenderTarget)
 	{
 		return;
 	}
@@ -683,68 +1062,16 @@ void UMjCamera::RequestReadback()
 	if (Rect.Width() <= 0 || Rect.Height() <= 0)
 	{
 		// RT not yet sized (allocation in flight on the render thread).
-		// Skip this tick; auto-readback will retry next frame.
+		// Skip this request; the capture scheduler will retry.
 		return;
 	}
 
-	// No lock needed -- Pending* is touched only by the game thread
-	// (this function and TickComponent's fence-complete handler), and
-	// the bReadbackPending guard at the top of this function blocks
-	// concurrent RequestReadback re-entry while a render command is in
-	// flight. Ready* is what the bridge consumer touches; it's separate
-	// and managed under FrameLock in TickComponent / ConsumePixels.
-	TArray<FColor>* PixelsPtr = nullptr;
-	TArray<float>* FloatPtr = nullptr;
-	bReadbackPending = true;
-	if (CaptureMode == EMjCameraMode::Depth)
-	{
-		PendingFloatPixels.Emplace();
-		FloatPtr = &PendingFloatPixels.GetValue();
-		FloatPtr->SetNumUninitialized(Rect.Width() * Rect.Height());
-	}
-	else
-	{
-		PendingPixels.Emplace();
-		PixelsPtr = &PendingPixels.GetValue();
-		PixelsPtr->SetNumUninitialized(Rect.Width() * Rect.Height());
-	}
-
-	if (CaptureMode == EMjCameraMode::Depth)
-	{
-		// PF_R32_FLOAT render target: ReadSurfaceFData lands a 4-channel
-		// FLinearColor per pixel; we keep just the R channel post-fence.
-		// Slightly wasteful at readback (4x temp memory) but uses the
-		// stock UE async API.
-		ENQUEUE_RENDER_COMMAND(MjCameraReadbackDepth)(
-			[Resource, FloatPtr, Rect](FRHICommandListImmediate& RHICmdList) {
-				TArray<FLinearColor> Scratch;
-				RHICmdList.ReadSurfaceData(
-					Resource->GetRenderTargetTexture(),
-					Rect,
-					Scratch,
-					FReadSurfaceDataFlags(RCM_MinMax, CubeFace_MAX));
-				if (Scratch.Num() == FloatPtr->Num())
-				{
-					for (int32 i = 0; i < Scratch.Num(); ++i)
-					{
-						(*FloatPtr)[i] = Scratch[i].R;
-					}
-				}
-			});
-	}
-	else
-	{
-		ENQUEUE_RENDER_COMMAND(MjCameraReadback)(
-			[Resource, PixelsPtr, Rect](FRHICommandListImmediate& RHICmdList) {
-				RHICmdList.ReadSurfaceData(
-					Resource->GetRenderTargetTexture(),
-					Rect,
-					*PixelsPtr,
-					FReadSurfaceDataFlags(RCM_UNorm, CubeFace_MAX));
-			});
-	}
-
-	ReadbackFence.BeginFence();
+	const bool bFloatPixels = CaptureMode == EMjCameraMode::Depth;
+	FMjTextureReadback* Readback = new FMjTextureReadback(bFloatPixels);
+	PendingReadbacks.Add(Readback);
+	Readback->Start(
+		Resource->GetRenderTargetTexture(),
+		FIntPoint(Rect.Width(), Rect.Height()));
 }
 
 bool UMjCamera::IsReadbackReady() const
@@ -776,6 +1103,21 @@ TArray<float> UMjCamera::ConsumeFloatPixels()
 		return Result;
 	}
 	return TArray<float>();
+}
+
+bool UMjCamera::CopyLatestFloatPixels(
+	TArray<float>& OutPixels,
+	uint64& InOutSequence)
+{
+	FScopeLock Lock(&FrameLock);
+	if (LatestFloatPixels.IsEmpty() || InOutSequence == FloatFrameSequence)
+	{
+		return false;
+	}
+
+	OutPixels = LatestFloatPixels;
+	InOutSequence = FloatFrameSequence;
+	return true;
 }
 
 FString UMjCamera::GetActualZmqEndpoint() const

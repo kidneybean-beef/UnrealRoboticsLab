@@ -128,6 +128,8 @@ void UMjPropertyRow::SetSliderRange(FVector2D range)
 
 void UMjPropertyRow::SetValue(float NewValue)
 {
+	TGuardValue<bool> GuardSuppress(bSuppressValueChanged, true);
+
 	if (PropertyType == EMjPropertyType::Slider && PropertySlider)
 	{
 		PropertySlider->SetValue(NewValue);
@@ -154,6 +156,9 @@ void UMjPropertyRow::HandleSliderChanged(float Value)
 {
 	if (PropertyType == EMjPropertyType::Slider)
 	{
+		if (bSuppressValueChanged)
+			return;
+
 		if (ValueDisplay)
 		{
 			ValueDisplay->SetText(FText::FromString(FString::Printf(TEXT("%8.3f"), Value)));
@@ -166,6 +171,9 @@ void UMjPropertyRow::HandleToggleChanged(bool bChecked)
 {
 	if (PropertyType == EMjPropertyType::Toggle)
 	{
+		if (bSuppressValueChanged)
+			return;
+
 		float Val = bChecked ? 1.0f : 0.0f;
 		if (ValueDisplay)
 		{

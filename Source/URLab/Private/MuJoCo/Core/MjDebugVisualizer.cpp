@@ -785,7 +785,7 @@ void UMjDebugVisualizer::AcquireSegPool(EMjCameraMode mode, UMjCamera* Camera,
 	const bool bFirstSubscriber = Subs->Num() == 0;
 	Subs->Add(Camera);
 
-	if (bFirstSubscriber)
+	if (bFirstSubscriber || Pool->IsEmpty())
 	{
 		BuildSegPool(mode);
 	}
