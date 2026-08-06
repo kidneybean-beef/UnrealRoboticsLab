@@ -50,6 +50,15 @@ namespace
 constexpr const TCHAR* kBinSuffix = TEXT("__b64__");
 constexpr int32 kBinSuffixLen = 7;
 
+FString JsonKeyToFString(const FJsonObject::FStringType& Key)
+{
+#if UE_JSONOBJECT_LEGACY_STRING_KEYS
+	return Key;
+#else
+	return FString(Key.ToView());
+#endif
+}
+
 template <typename Stream>
 void PackString(clmdep_msgpack::packer<Stream>& Packer, const FString& S)
 {
@@ -73,7 +82,7 @@ void PackJsonObjectInner(clmdep_msgpack::packer<Stream>& Packer,
 	Packer.pack_map(Obj->Values.Num());
 	for (const auto& Kv : Obj->Values)
 	{
-		const FString& Key = Kv.Key;
+		const FString Key = JsonKeyToFString(Kv.Key);
 		// Special-case keys with kBinSuffix: emit real msgpack bin rather
 		// than the base64-as-string form the JSON tree carries.
 		if (Key.EndsWith(kBinSuffix, ESearchCase::CaseSensitive))

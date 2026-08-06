@@ -208,10 +208,10 @@ TSharedPtr<FJsonObject> HandleEnsureManager(const TSharedPtr<FJsonObject>& /*Req
 		return MakeJsonError(TEXT("no_world"), TEXT("editor world unavailable"));
 
 	AAMjManager* Existing = nullptr;
-	for (TActorIterator<AAMjManager> It(World); It; ++It)
+	TActorIterator<AAMjManager> It(World);
+	if (It)
 	{
 		Existing = *It;
-		break;
 	}
 	const bool bWasExisting = (Existing != nullptr);
 
