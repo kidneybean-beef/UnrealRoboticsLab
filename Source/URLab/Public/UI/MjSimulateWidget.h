@@ -33,7 +33,10 @@ class UButton;
 class UComboBoxString;
 class UMjPropertyRow;
 class UMjCameraFeedEntry;
+class UMjCamera;
 class UCheckBox;
+class SMjKeyInputOverlay;
+class SWidget;
 
 /**
  * @class UMjSimulateWidget
@@ -132,6 +135,9 @@ protected:
 	UPROPERTY()
 	TArray<UMjCameraFeedEntry*> ActiveCameraFeeds;
 
+	/** Runtime camera toggle rows for the selected articulation. */
+	TMap<FString, TWeakObjectPtr<UMjCamera>> CameraToggleTargets;
+
 	/** @brief The most recently captured simulation snapshot. */
 	UPROPERTY()
 	class UMjSimulationState* LastSnapshot;
@@ -165,6 +171,7 @@ protected:
 	void PopulateManagerSettings();
 	void RefreshArticulationControls();
 	void UpdateMonitorValues();
+	void UpdateTwistDashDisplay();
 
 	UFUNCTION()
 	void HandleManagerOptionChanged(float NewValue, const FString& OptionName);
@@ -191,6 +198,7 @@ protected:
 	void RebuildReplayBindingUI(UVerticalBox* ReplayBox);
 
 	virtual void NativeConstruct() override;
+	virtual void NativeDestruct() override;
 
 private:
 	bool bIsMouseEnabled = false;
@@ -206,6 +214,21 @@ private:
 	/** @brief Save Recording button (dynamically created). */
 	UPROPERTY()
 	UButton* SaveRecordingButton = nullptr;
+
+	/** @brief Dynamically created locomotion rows whose displayed value reflects Shift dash. */
+	UPROPERTY()
+	UMjPropertyRow* TwistForwardSpeedRow = nullptr;
+
+	UPROPERTY()
+	UMjPropertyRow* TwistStrafeSpeedRow = nullptr;
+
+	UPROPERTY()
+	UMjPropertyRow* TwistTurnRateRow = nullptr;
+
+	TSharedPtr<SMjKeyInputOverlay> KeyInputOverlayWidget;
+	TSharedPtr<SWidget> KeyInputOverlayViewportWidget;
+
+	bool bKeyOverlayVisible = false;
 
 	/** @brief Dropdown for selecting keyframes on the current articulation. */
 	UPROPERTY()
@@ -225,6 +248,10 @@ private:
 
 	/** @brief Refreshes keyframe dropdown for the current articulation. */
 	void RefreshKeyframeDropdown();
+
+	void SetKeyOverlayVisible(bool bVisible);
+	void UpdateKeyOverlay();
+	void RemoveKeyOverlay();
 
 	/** @brief Handles Reset to Keyframe button click. */
 	UFUNCTION()

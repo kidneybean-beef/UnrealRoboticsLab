@@ -70,6 +70,7 @@ public class URLab : ModuleRules
 			"RHI",
 			"UMG",
 			"AssetRegistry",
+			"EnhancedInput",
 			"ProceduralMeshComponent",
 			"GeometryFramework",
 			"GeometryCore"
@@ -89,7 +90,6 @@ public class URLab : ModuleRules
 		{
 			"CinematicCamera",
 			"ImageWrapper",
-			"EnhancedInput",
 			"Chaos",
 			"Landscape",
 			"Eigen",

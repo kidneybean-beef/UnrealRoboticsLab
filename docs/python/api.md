@@ -228,8 +228,11 @@ short-circuits to `READY` without restarting PIE.
 ```python
 client.runtime.set_paused(paused: bool) -> bool
 client.runtime.set_sim_speed(percent: float) -> float          # 100 = realtime
+client.runtime.get_camera_enabled(articulation, camera) -> dict
+client.runtime.set_camera_enabled(articulation, camera, enabled) -> dict
 client.runtime.set_control_source(source, *, articulation=None) -> None  # "zmq" | "ui"
 client.runtime.set_twist(articulation, *, linear=(0,0,0), angular=(0,0,0)) -> None
+client.runtime.set_twist_control_state(articulation, *, keys=None, dash_active=None, **limits) -> dict
 client.runtime.set_qpos(target, qpos, *, by_name=False) -> None
 client.runtime.set_mocap_pose(body, *, pos=None, quat=None) -> MocapPose
 client.runtime.read_mocap_pose(body) -> MocapPose
@@ -581,6 +584,9 @@ cam.name           # str
 cam.mode           # CameraMode (real / depth / semantic / instance)
 cam.resolution     # (W, H)
 cam.fovy           # vertical FOV in degrees
+cam.depth_near_cm  # depth-preview near range in centimetres
+cam.depth_far_cm   # depth-preview far range in centimetres
+cam.enabled        # initial master-switch state from the handshake
 cam.dtype          # uint8 (real / segm) or float32 (depth)
 cam.latest_frame   # np.ndarray | None
 cam.sim_time       # float | None
@@ -591,6 +597,17 @@ continuously from per-camera SUB threads in `live` mode.
 `include_cameras` accepts `True` / `False`, or a mapping such as
 `{"head": "sync"}` (block for a fresh frame) or `{"head": "latest"}`
 (ship the cached frame).
+
+Camera capture can be stopped without ending the simulation:
+
+```python
+client.runtime.set_camera_enabled("robot_0", "front_depth", False)
+state = client.runtime.get_camera_enabled("robot_0", "front_depth")
+```
+
+Disabling a camera releases its render target, stops scene capture and GPU
+readback, and suspends its ZMQ publisher worker. The endpoint identity is
+retained, so existing subscribers reconnect when capture is enabled again.
 
 | Mode | Shape | Channels |
 |---|---|---|

@@ -50,6 +50,15 @@
 
 namespace
 {
+FString JsonKeyToFString(const FJsonObject::FStringType& Key)
+{
+#if UE_JSONOBJECT_LEGACY_STRING_KEYS
+	return Key;
+#else
+	return FString(Key.ToView());
+#endif
+}
+
 /** Map enum to wire-format string, matching the Python StepMode enum values. */
 FString StepModeToString(EStepMode Mode)
 {
@@ -203,12 +212,26 @@ void FURLabRpcDispatcher::RegisterDispatcherOps()
 		[this](auto& R) { return HandleSetSimSpeed(R); },
 		/*Reply=*/{TEXT("op:string"), TEXT("percent:float")},
 		/*Required=*/{TEXT("percent")});
+	Reg(TEXT("get_camera_enabled"), EOpCategory::ManagerRequired, TEXT("runtime"),
+		[this](auto& R) { return HandleCameraEnabled(R, false); },
+		/*Reply=*/{TEXT("op:string"), TEXT("articulation:string"),
+			TEXT("camera:string"), TEXT("enabled:bool"), TEXT("streaming:bool")},
+		/*Required=*/{TEXT("articulation"), TEXT("camera")});
+	Reg(TEXT("set_camera_enabled"), EOpCategory::ManagerRequired, TEXT("runtime"),
+		[this](auto& R) { return HandleCameraEnabled(R, true); },
+		/*Reply=*/{TEXT("op:string"), TEXT("articulation:string"),
+			TEXT("camera:string"), TEXT("enabled:bool"), TEXT("streaming:bool")},
+		/*Required=*/{TEXT("articulation"), TEXT("camera"), TEXT("enabled")});
 	Reg(TEXT("set_control_source"), EOpCategory::ManagerRequired, TEXT("runtime"),
 		[this](auto& R) { return HandleSetControlSource(R); },
 		{TEXT("op:string")});
 	Reg(TEXT("set_twist"), EOpCategory::ManagerRequired, TEXT("runtime"),
 		[this](auto& R) { return HandleSetTwist(R); },
 		{TEXT("op:string")});
+	Reg(TEXT("set_twist_control_state"), EOpCategory::ManagerRequired, TEXT("runtime"),
+		[this](auto& R) { return HandleSetTwistControlState(R); },
+		/*Reply=*/{TEXT("op:string"), TEXT("articulation:string"), TEXT("dash_active:bool"), TEXT("keys:object?")},
+		/*Required=*/{TEXT("articulation")});
 	Reg(TEXT("set_qpos"), EOpCategory::ManagerRequired, TEXT("runtime"),
 		[this](auto& R) { return HandleSetQpos(R); },
 		/*Reply=*/{TEXT("op:string"), TEXT("target:string"), TEXT("actor_id:string?"), TEXT("actor_name:string?"), TEXT("qpos:array"), TEXT("free_base_shortcut:bool")},
@@ -904,8 +927,11 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildHandshakePayload(AAMjManager* 
 			TArray<TSharedPtr<FJsonValue>> Res;
 			Res.Add(MakeShared<FJsonValueNumber>(Cam->resolution.Num() > 0 ? Cam->resolution[0] : 0));
 			Res.Add(MakeShared<FJsonValueNumber>(Cam->resolution.Num() > 1 ? Cam->resolution[1] : 0));
-			CamObj->SetArrayField(TEXT("resolution"), Res);
-			CamObj->SetNumberField(TEXT("fovy"), Cam->fovy);
+				CamObj->SetArrayField(TEXT("resolution"), Res);
+				CamObj->SetNumberField(TEXT("fovy"), Cam->fovy);
+				CamObj->SetNumberField(TEXT("depth_near_cm"), Cam->DepthNearCm);
+				CamObj->SetNumberField(TEXT("depth_far_cm"), Cam->DepthFarCm);
+				CamObj->SetBoolField(TEXT("enabled"), Cam->IsCameraEnabled());
 
 			FString Endpoint = Cam->GetActualZmqEndpoint();
 			Endpoint.ReplaceInline(TEXT("*"), TEXT("127.0.0.1"));
@@ -984,37 +1010,38 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleStep(const TSharedPtr<FJsonOb
 
 		FMjStepRequest TmpReq;
 		const TSharedPtr<FJsonObject>* PerArt = nullptr;
-		if (Req->TryGetObjectField(TEXT("per_articulation"), PerArt) && PerArt && PerArt->IsValid())
-		{
-			for (auto& Pair : (*PerArt)->Values)
+			if (Req->TryGetObjectField(TEXT("per_articulation"), PerArt) && PerArt && PerArt->IsValid())
 			{
-				const TSharedPtr<FJsonObject>* ArtObj = nullptr;
-				if (!Pair.Value->TryGetObject(ArtObj) || !ArtObj || !ArtObj->IsValid())
-					continue;
-
-				FString CtlMode;
-				if ((*ArtObj)->TryGetStringField(TEXT("control_mode"), CtlMode))
-					TmpReq.PerArticulationControlMode.Add(Pair.Key, CtlMode);
-
-				const TArray<TSharedPtr<FJsonValue>>* CtrlList = nullptr;
-				if ((*ArtObj)->TryGetArrayField(TEXT("ctrl"), CtrlList) && CtrlList)
+				for (auto& Pair : (*PerArt)->Values)
 				{
-					if (AMjArticulation* Art = Cast<AMjArticulation>(Mgr->GetArticulation(Pair.Key)))
+					const FString ArticulationName = JsonKeyToFString(Pair.Key);
+					const TSharedPtr<FJsonObject>* ArtObj = nullptr;
+					if (!Pair.Value->TryGetObject(ArtObj) || !ArtObj || !ArtObj->IsValid())
+						continue;
+
+					FString CtlMode;
+					if ((*ArtObj)->TryGetStringField(TEXT("control_mode"), CtlMode))
+						TmpReq.PerArticulationControlMode.Add(ArticulationName, CtlMode);
+
+					const TArray<TSharedPtr<FJsonValue>>* CtrlList = nullptr;
+					if ((*ArtObj)->TryGetArrayField(TEXT("ctrl"), CtrlList) && CtrlList)
 					{
-						TArray<UMjActuator*> Acts = Art->GetActuators();
-						for (int32 i = 0; i < CtrlList->Num() && i < Acts.Num(); ++i)
+						if (AMjArticulation* Art = Cast<AMjArticulation>(Mgr->GetArticulation(ArticulationName)))
+						{
+							TArray<UMjActuator*> Acts = Art->GetActuators();
+							for (int32 i = 0; i < CtrlList->Num() && i < Acts.Num(); ++i)
 						{
 							UMjActuator* A = Acts[i];
 							if (!A)
 								continue;
 							FString Local = A->GetMjName();
-							FString Prefix = Art->GetName() + TEXT("_");
-							if (Local.StartsWith(Prefix))
-								Local = Local.Mid(Prefix.Len());
-							TmpReq.PerArticulationCtrl.FindOrAdd(Pair.Key).Add(
-								{Local, (float)(*CtrlList)[i]->AsNumber()});
+								FString Prefix = Art->GetName() + TEXT("_");
+								if (Local.StartsWith(Prefix))
+									Local = Local.Mid(Prefix.Len());
+								TmpReq.PerArticulationCtrl.FindOrAdd(ArticulationName).Add(
+									{Local, (float)(*CtrlList)[i]->AsNumber()});
+							}
 						}
-					}
 				}
 			}
 		}
@@ -1059,16 +1086,17 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleStep(const TSharedPtr<FJsonOb
 		if (Req->TryGetObjectField(TEXT("include_cameras"), CamObj) && CamObj && CamObj->IsValid())
 		{
 			for (const auto& Kv : (*CamObj)->Values)
-			{
-				FString Mode;
-				if (Kv.Value.IsValid() && Kv.Value->TryGetString(Mode))
 				{
-					ECameraInclude E = ECameraInclude::Latest;
-					if (Mode.Equals(TEXT("sync"), ESearchCase::IgnoreCase))
-						E = ECameraInclude::Sync;
-					CameraSpec.Add(Kv.Key, E);
+					FString Mode;
+					if (Kv.Value.IsValid() && Kv.Value->TryGetString(Mode))
+					{
+						const FString CameraName = JsonKeyToFString(Kv.Key);
+						ECameraInclude E = ECameraInclude::Latest;
+						if (Mode.Equals(TEXT("sync"), ESearchCase::IgnoreCase))
+							E = ECameraInclude::Sync;
+						CameraSpec.Add(CameraName, E);
+					}
 				}
-			}
 		}
 		else
 		{
@@ -1183,65 +1211,66 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleStep(const TSharedPtr<FJsonOb
 	Cmd->Request.NSteps = NSteps > 0 ? NSteps : 1;
 
 	const TSharedPtr<FJsonObject>* PerArt = nullptr;
-	if (Req->TryGetObjectField(TEXT("per_articulation"), PerArt) && PerArt && PerArt->IsValid())
-	{
-		for (auto& Pair : (*PerArt)->Values)
+		if (Req->TryGetObjectField(TEXT("per_articulation"), PerArt) && PerArt && PerArt->IsValid())
 		{
-			const TSharedPtr<FJsonObject>* ArtObj = nullptr;
-			if (!Pair.Value->TryGetObject(ArtObj) || !ArtObj || !ArtObj->IsValid())
-				continue;
+			for (auto& Pair : (*PerArt)->Values)
+			{
+				const FString ArticulationName = JsonKeyToFString(Pair.Key);
+				const TSharedPtr<FJsonObject>* ArtObj = nullptr;
+				if (!Pair.Value->TryGetObject(ArtObj) || !ArtObj || !ArtObj->IsValid())
+					continue;
 
 			// control_mode override
-			FString CtlMode;
-			if ((*ArtObj)->TryGetStringField(TEXT("control_mode"), CtlMode))
-			{
-				Cmd->Request.PerArticulationControlMode.Add(Pair.Key, CtlMode);
-			}
+				FString CtlMode;
+				if ((*ArtObj)->TryGetStringField(TEXT("control_mode"), CtlMode))
+				{
+					Cmd->Request.PerArticulationControlMode.Add(ArticulationName, CtlMode);
+				}
 
 			const TArray<TSharedPtr<FJsonValue>>* CtrlList = nullptr;
-			if ((*ArtObj)->TryGetArrayField(TEXT("ctrl"), CtrlList) && CtrlList)
-			{
-				// Positional ctrl array: indexed in articulation actuator order.
-				if (AMjArticulation* Art = Cast<AMjArticulation>(Mgr->GetArticulation(Pair.Key)))
+				if ((*ArtObj)->TryGetArrayField(TEXT("ctrl"), CtrlList) && CtrlList)
 				{
-					TArray<UMjActuator*> Acts = Art->GetActuators();
+					// Positional ctrl array: indexed in articulation actuator order.
+					if (AMjArticulation* Art = Cast<AMjArticulation>(Mgr->GetArticulation(ArticulationName)))
+					{
+						TArray<UMjActuator*> Acts = Art->GetActuators();
 					for (int32 i = 0; i < CtrlList->Num() && i < Acts.Num(); ++i)
 					{
 						UMjActuator* A = Acts[i];
 						if (!A)
 							continue;
 						FString LocalName = A->GetMjName();
-						FString Prefix = Art->GetName() + TEXT("_");
-						if (LocalName.StartsWith(Prefix))
-							LocalName = LocalName.Mid(Prefix.Len());
-						Cmd->Request.PerArticulationCtrl.FindOrAdd(Pair.Key).Add(
-							{LocalName, (float)(*CtrlList)[i]->AsNumber()});
+							FString Prefix = Art->GetName() + TEXT("_");
+							if (LocalName.StartsWith(Prefix))
+								LocalName = LocalName.Mid(Prefix.Len());
+							Cmd->Request.PerArticulationCtrl.FindOrAdd(ArticulationName).Add(
+								{LocalName, (float)(*CtrlList)[i]->AsNumber()});
+						}
 					}
-				}
 			}
 
 			// Named ctrl map alternative.
 			const TSharedPtr<FJsonObject>* CtrlMap = nullptr;
-			if ((*ArtObj)->TryGetObjectField(TEXT("ctrl_map"), CtrlMap) && CtrlMap && CtrlMap->IsValid())
-			{
-				for (auto& KV : (*CtrlMap)->Values)
+				if ((*ArtObj)->TryGetObjectField(TEXT("ctrl_map"), CtrlMap) && CtrlMap && CtrlMap->IsValid())
 				{
-					Cmd->Request.PerArticulationCtrl.FindOrAdd(Pair.Key).Add(
-						{KV.Key, (float)KV.Value->AsNumber()});
+					for (auto& KV : (*CtrlMap)->Values)
+					{
+						Cmd->Request.PerArticulationCtrl.FindOrAdd(ArticulationName).Add(
+							{JsonKeyToFString(KV.Key), (float)KV.Value->AsNumber()});
+					}
 				}
-			}
 
 			// xfrc_applied: { body_name: [fx,fy,fz,tx,ty,tz] }. Cleared after step.
-			const TSharedPtr<FJsonObject>* XfrcMap = nullptr;
-			if ((*ArtObj)->TryGetObjectField(TEXT("xfrc_applied"), XfrcMap) && XfrcMap && XfrcMap->IsValid())
-			{
-				TMap<FString, TArray<double>>& BodyMap = Cmd->Request.PerArticulationXfrc.FindOrAdd(Pair.Key);
-				for (auto& KV : (*XfrcMap)->Values)
+				const TSharedPtr<FJsonObject>* XfrcMap = nullptr;
+				if ((*ArtObj)->TryGetObjectField(TEXT("xfrc_applied"), XfrcMap) && XfrcMap && XfrcMap->IsValid())
 				{
-					const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
-					if (KV.Value->TryGetArray(Arr) && Arr && Arr->Num() == 6)
+					TMap<FString, TArray<double>>& BodyMap = Cmd->Request.PerArticulationXfrc.FindOrAdd(ArticulationName);
+					for (auto& KV : (*XfrcMap)->Values)
 					{
-						TArray<double>& Six = BodyMap.FindOrAdd(KV.Key);
+						const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+						if (KV.Value->TryGetArray(Arr) && Arr && Arr->Num() == 6)
+						{
+							TArray<double>& Six = BodyMap.FindOrAdd(JsonKeyToFString(KV.Key));
 						Six.SetNum(6);
 						for (int i = 0; i < 6; ++i)
 							Six[i] = (*Arr)[i]->AsNumber();
@@ -1477,10 +1506,8 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildStepObservations(AAMjManager* 
 
 			// sensors by name — use sensor MjID + dim.
 			TSharedPtr<FJsonObject> Sensors = MakeShared<FJsonObject>();
-			TArray<UMjSensor*> SensorComponents;
-			Art->GetComponents<UMjSensor>(SensorComponents);
 			FString Prefix = Art->GetName() + TEXT("_");
-			for (UMjSensor* S : SensorComponents)
+			for (UMjSensor* S : Art->GetSensors())
 			{
 				if (!S)
 					continue;
@@ -1504,12 +1531,10 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildStepObservations(AAMjManager* 
 
 		if (bWantFull)
 		{
-			// body xpos/xquat — discovered through articulation's MjBody components.
+			// body xpos/xquat — use the immutable MuJoCo-ID cache from PostSetup.
 			TSharedPtr<FJsonObject> Bodies = MakeShared<FJsonObject>();
-			TArray<UMjBody*> BodyComponents;
-			Art->GetComponents<UMjBody>(BodyComponents);
 			FString Prefix = Art->GetName() + TEXT("_");
-			for (UMjBody* B : BodyComponents)
+			for (UMjBody* B : Art->GetBodies())
 			{
 				if (!B || B->bIsDefault)
 					continue;
@@ -1547,7 +1572,7 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildStepObservations(AAMjManager* 
 
 		// geometry_msgs/Twist-aligned: (linear.x, linear.y, angular.z)
 		// filled; rest stays zero. Only when a TwistController is attached.
-		if (UMjTwistController* TwistCtrl = Art->FindComponentByClass<UMjTwistController>())
+		if (UMjTwistController* TwistCtrl = Art->GetCachedTwistController())
 		{
 			const FVector Twist = TwistCtrl->GetTwist(); // (Vx, Vy, YawRate)
 
@@ -1823,13 +1848,14 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleReset(const TSharedPtr<FJsonO
 
 		// Per-articulation qpos overrides (joint-name -> value).
 		const TSharedPtr<FJsonObject>* PerArt = nullptr;
-		if (Req->TryGetObjectField(TEXT("per_articulation_qpos"), PerArt) && PerArt && PerArt->IsValid())
-		{
-			for (auto& APair : (*PerArt)->Values)
+			if (Req->TryGetObjectField(TEXT("per_articulation_qpos"), PerArt) && PerArt && PerArt->IsValid())
 			{
-				AMjArticulation* Art = Mgr->GetArticulation(APair.Key);
-				if (!Art)
-					continue;
+				for (auto& APair : (*PerArt)->Values)
+				{
+					const FString ArticulationName = JsonKeyToFString(APair.Key);
+					AMjArticulation* Art = Mgr->GetArticulation(ArticulationName);
+					if (!Art)
+						continue;
 				const TSharedPtr<FJsonObject>* QObj = nullptr;
 				if (!APair.Value->TryGetObject(QObj) || !QObj || !QObj->IsValid())
 					continue;
@@ -1837,10 +1863,11 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleReset(const TSharedPtr<FJsonO
 				FString Prefix = Art->GetName() + TEXT("_");
 				for (auto& JPair : (*QObj)->Values)
 				{
-					FString FullName = Prefix + JPair.Key;
+					const FString JointName = JsonKeyToFString(JPair.Key);
+					FString FullName = Prefix + JointName;
 					int Jid = mj_name2id(m, mjOBJ_JOINT, TCHAR_TO_UTF8(*FullName));
 					if (Jid < 0)
-						Jid = mj_name2id(m, mjOBJ_JOINT, TCHAR_TO_UTF8(*JPair.Key));
+						Jid = mj_name2id(m, mjOBJ_JOINT, TCHAR_TO_UTF8(*JointName));
 					if (Jid < 0)
 						continue;
 					int QAddr = m->jnt_qposadr[Jid];
@@ -2479,6 +2506,127 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleSetSimSpeed(const TSharedPtr<
 }
 
 // =============================================================================
+// get_camera_enabled / set_camera_enabled
+// =============================================================================
+
+TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleCameraEnabled(
+	const TSharedPtr<FJsonObject>& Req, bool bSet)
+{
+	AAMjManager* Mgr = OwnerMgr.Get();
+	if (!Mgr)
+		return MakeError(TEXT("not_ready"), TEXT("Manager not initialised"));
+
+	FString ArticulationName;
+	FString CameraName;
+	if (!Req->TryGetStringField(TEXT("articulation"), ArticulationName)
+		|| !Req->TryGetStringField(TEXT("camera"), CameraName))
+	{
+		return MakeError(
+			TEXT("missing_field"),
+			TEXT("camera operation requires 'articulation' and 'camera'"));
+	}
+
+	bool bRequestedEnabled = false;
+	if (bSet && !Req->TryGetBoolField(TEXT("enabled"), bRequestedEnabled))
+	{
+		return MakeError(
+			TEXT("missing_field"),
+			TEXT("set_camera_enabled requires boolean 'enabled'"));
+	}
+
+	struct FCameraStateResult
+	{
+		bool bFound = false;
+		bool bEnabled = false;
+		bool bStreaming = false;
+		FString ResolvedArticulation;
+		FString ResolvedCamera;
+	};
+	TSharedRef<FCameraStateResult, ESPMode::ThreadSafe> Result =
+		MakeShared<FCameraStateResult, ESPMode::ThreadSafe>();
+	TWeakObjectPtr<AAMjManager> WeakManager(Mgr);
+
+	auto Apply = [WeakManager, ArticulationName, CameraName,
+					 bSet, bRequestedEnabled, Result]() {
+		AAMjManager* Manager = WeakManager.Get();
+		if (!Manager)
+			return;
+
+		for (AMjArticulation* Articulation : Manager->GetAllArticulations())
+		{
+			if (!Articulation
+				|| !Articulation->GetName().Equals(
+					ArticulationName, ESearchCase::IgnoreCase))
+			{
+				continue;
+			}
+
+			TArray<UMjCamera*> Cameras;
+			Articulation->GetComponents<UMjCamera>(Cameras);
+			for (UMjCamera* Camera : Cameras)
+			{
+				if (!Camera)
+					continue;
+				const FString QualifiedName =
+					Articulation->GetName() + TEXT("/") + Camera->GetName();
+				if (!Camera->GetName().Equals(CameraName, ESearchCase::IgnoreCase)
+					&& !Camera->GetMjName().Equals(CameraName, ESearchCase::IgnoreCase)
+					&& !QualifiedName.Equals(CameraName, ESearchCase::IgnoreCase))
+				{
+					continue;
+				}
+
+				if (bSet)
+				{
+					Camera->SetCameraEnabled(bRequestedEnabled);
+				}
+				Result->bFound = true;
+				Result->bEnabled = Camera->IsCameraEnabled();
+				Result->bStreaming = Camera->IsStreamingActive();
+				Result->ResolvedArticulation = Articulation->GetName();
+				Result->ResolvedCamera = Camera->GetName();
+				return;
+			}
+			return;
+		}
+	};
+
+	if (IsInGameThread())
+	{
+		Apply();
+	}
+	else
+	{
+		FEvent* Done = FPlatformProcess::GetSynchEventFromPool(false);
+		AsyncTask(ENamedThreads::GameThread, [Apply, Done]() {
+			Apply();
+			Done->Trigger();
+		});
+		Done->Wait();
+		FPlatformProcess::ReturnSynchEventToPool(Done);
+	}
+
+	if (!Result->bFound)
+	{
+		return MakeError(
+			TEXT("camera_not_found"),
+			FString::Printf(
+				TEXT("camera '%s' was not found on articulation '%s'"),
+				*CameraName, *ArticulationName));
+	}
+
+	TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+	Reply->SetStringField(
+		TEXT("op"),
+		bSet ? TEXT("set_camera_enabled_ok") : TEXT("get_camera_enabled_ok"));
+	Reply->SetStringField(TEXT("articulation"), Result->ResolvedArticulation);
+	Reply->SetStringField(TEXT("camera"), Result->ResolvedCamera);
+	Reply->SetBoolField(TEXT("enabled"), Result->bEnabled);
+	Reply->SetBoolField(TEXT("streaming"), Result->bStreaming);
+	return Reply;
+}
+
+// =============================================================================
 // set_control_source
 // =============================================================================
 
@@ -2588,6 +2736,97 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleSetTwist(const TSharedPtr<FJs
 		A.Add(MakeShared<FJsonValueNumber>(YawRate));
 		Reply->SetArrayField(TEXT("angular"), A);
 	}
+	return Reply;
+}
+
+// =============================================================================
+// set_twist_control_state
+// =============================================================================
+
+TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleSetTwistControlState(const TSharedPtr<FJsonObject>& Req)
+{
+	AAMjManager* Mgr = OwnerMgr.Get();
+	if (!Mgr)
+		return MakeError(TEXT("not_ready"), TEXT("Manager missing"));
+
+	FString ArtName;
+	if (!Req->TryGetStringField(TEXT("articulation"), ArtName))
+		return MakeError(TEXT("missing_field"), TEXT("set_twist_control_state requires 'articulation'"));
+
+	AMjArticulation* Art = Mgr->GetArticulation(ArtName);
+	if (!Art)
+		return MakeError(TEXT("unknown_articulation"), ArtName);
+
+	UMjTwistController* TC = Art->FindComponentByClass<UMjTwistController>();
+	if (!TC)
+		return MakeError(TEXT("no_twist_controller"),
+			FString::Printf(TEXT("Articulation '%s' has no UMjTwistController"), *ArtName));
+
+	auto ReadNonNegative = [&Req](const TCHAR* Field, float CurrentValue) {
+		double WireValue = 0.0;
+		if (Req->TryGetNumberField(Field, WireValue))
+		{
+			return FMath::Max(0.f, static_cast<float>(WireValue));
+		}
+		return CurrentValue;
+	};
+
+	const float NewMaxVx = ReadNonNegative(TEXT("max_vx"), TC->MaxVx);
+	const float NewMaxVy = ReadNonNegative(TEXT("max_vy"), TC->MaxVy);
+	const float NewMaxYaw = ReadNonNegative(TEXT("max_yaw"), TC->MaxYawRate);
+	const float NewDashMaxVx = ReadNonNegative(TEXT("dash_max_vx"), TC->KeyboardDashMaxVx);
+	const float NewDashMaxVy = ReadNonNegative(TEXT("dash_max_vy"), TC->KeyboardDashMaxVy);
+	const float NewDashMaxYaw = ReadNonNegative(TEXT("dash_max_yaw"), TC->KeyboardDashMaxYawRate);
+	TC->SetVelocityLimits(NewMaxVx, NewMaxVy, NewMaxYaw, NewDashMaxVx, NewDashMaxVy, NewDashMaxYaw);
+
+	bool bDashActive = false;
+	if (Req->TryGetBoolField(TEXT("dash_active"), bDashActive))
+	{
+		TC->SetExternalDashDisplay(bDashActive);
+	}
+
+	const TSharedPtr<FJsonObject>* KeysObj = nullptr;
+	if (Req->TryGetObjectField(TEXT("keys"), KeysObj) && KeysObj && KeysObj->IsValid())
+	{
+		auto ReadKey = [KeysObj](const TCHAR* Field) {
+			bool bPressed = false;
+			(*KeysObj)->TryGetBoolField(Field, bPressed);
+			return bPressed;
+		};
+
+		FMjTwistKeyState ExternalKeys;
+		ExternalKeys.bW = ReadKey(TEXT("w"));
+		ExternalKeys.bS = ReadKey(TEXT("s"));
+		ExternalKeys.bQ = ReadKey(TEXT("q"));
+		ExternalKeys.bE = ReadKey(TEXT("e"));
+		ExternalKeys.bA = ReadKey(TEXT("a"));
+		ExternalKeys.bD = ReadKey(TEXT("d"));
+		ExternalKeys.bSpace = ReadKey(TEXT("space"));
+		ExternalKeys.bShift = ReadKey(TEXT("shift"));
+		TC->SetExternalKeyState(ExternalKeys);
+	}
+
+	TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+	Reply->SetStringField(TEXT("op"), TEXT("set_twist_control_state_ok"));
+	Reply->SetStringField(TEXT("articulation"), ArtName);
+	Reply->SetNumberField(TEXT("max_vx"), TC->MaxVx);
+	Reply->SetNumberField(TEXT("max_vy"), TC->MaxVy);
+	Reply->SetNumberField(TEXT("max_yaw"), TC->MaxYawRate);
+	Reply->SetNumberField(TEXT("dash_max_vx"), TC->KeyboardDashMaxVx);
+	Reply->SetNumberField(TEXT("dash_max_vy"), TC->KeyboardDashMaxVy);
+	Reply->SetNumberField(TEXT("dash_max_yaw"), TC->KeyboardDashMaxYawRate);
+	Reply->SetBoolField(TEXT("dash_active"), TC->IsDashDisplayActive());
+	FMjTwistKeyState DisplayKeys = TC->GetExternalKeyState();
+	TSharedPtr<FJsonObject> ReplyKeys = MakeShared<FJsonObject>();
+	ReplyKeys->SetBoolField(TEXT("w"), DisplayKeys.bW);
+	ReplyKeys->SetBoolField(TEXT("s"), DisplayKeys.bS);
+	ReplyKeys->SetBoolField(TEXT("q"), DisplayKeys.bQ);
+	ReplyKeys->SetBoolField(TEXT("e"), DisplayKeys.bE);
+	ReplyKeys->SetBoolField(TEXT("a"), DisplayKeys.bA);
+	ReplyKeys->SetBoolField(TEXT("d"), DisplayKeys.bD);
+	ReplyKeys->SetBoolField(TEXT("space"), DisplayKeys.bSpace);
+	ReplyKeys->SetBoolField(TEXT("shift"), DisplayKeys.bShift);
+	Reply->SetObjectField(TEXT("keys"), ReplyKeys);
 	return Reply;
 }
 

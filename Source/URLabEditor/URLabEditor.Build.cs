@@ -57,7 +57,8 @@ public class URLabEditor : ModuleRules
 			"RenderCore",
 			"DesktopPlatform",
 			"Kismet",
-			"ToolMenus"
+			"ToolMenus",
+			"UMG"
 		});
 	}
 }

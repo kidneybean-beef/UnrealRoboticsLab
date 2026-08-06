@@ -632,6 +632,11 @@ void AMjArticulation::PostSetup(mjModel* Model, mjData* Data)
 			TendonIdMap.Add(ID, Tendon);
 	}
 
+	// Cache actor-component lookups before the physics worker starts. Runtime
+	// observation snapshots must never iterate OwnedComponents while the game
+	// thread may register camera or segmentation components.
+	CachedTwistController = FindComponentByClass<UMjTwistController>();
+
 	UE_LOG(LogURLab, Log, TEXT("AMjArticulation::PostSetup - %s maps (using prefix '%s'): %d actuators, %d joints, %d sensors, %d bodies, %d tendons"),
 		*GetName(), *m_prefix, ActuatorIdMap.Num(), JointIdMap.Num(), SensorIdMap.Num(), BodyIdMap.Num(), TendonIdMap.Num());
 

@@ -143,6 +143,8 @@ model.
       "mode": "depth",
       "resolution": [848, 480],
       "fovy": 58.0,
+      "depth_near_cm": 10.0,
+      "depth_far_cm": 10000.0,
       "zmq_endpoint": "tcp://127.0.0.1:5558",
       "zmq_topic": "g1/camera/head_rgbd"
     }
@@ -156,6 +158,8 @@ is attached. `actuator_types` carries the authored MuJoCo kind, which
 the model loses (all kinds compile to `<general>`). `original_names`
 maps live (possibly UE-renamed) names back to the source XML names per
 category. Camera `mode` is `real` / `depth` / `semantic` / `instance`.
+`depth_near_cm` and `depth_far_cm` expose the fixed range used by URLab's
+depth preview.
 
 ### Entities block
 
@@ -398,6 +402,27 @@ Errors `mode_locked_by_server` if the project pinned a mode, or
 The engine clamps to `[5, 100]`; the reply echoes the effective value.
 Affects live pacing only.
 
+### `get_camera_enabled` / `set_camera_enabled`
+
+```json
+{ "op": "get_camera_enabled", "session_id": "uuid-v4",
+  "articulation": "go2", "camera": "front_depth" }
+{ "op": "get_camera_enabled_ok", "articulation": "go2",
+  "camera": "front_depth", "enabled": false, "streaming": false }
+```
+
+```json
+{ "op": "set_camera_enabled", "session_id": "uuid-v4",
+  "articulation": "go2", "camera": "front_depth", "enabled": true }
+{ "op": "set_camera_enabled_ok", "articulation": "go2",
+  "camera": "front_depth", "enabled": true, "streaming": true }
+```
+
+The master switch starts or stops scene capture and GPU readback for one
+articulation camera. Camera lookup accepts its component name, MJCF name, or
+qualified articulation/component name. An unknown camera returns
+`camera_not_found`.
+
 ### `set_control_source`
 
 ```json
@@ -421,6 +446,20 @@ and `"ui"` (what the editor Details panel writes). With an
 Injects into the articulation's `UMjTwistController`. `linear[0:2]` map
 to vx/vy (m/s); `angular[2]` maps to yaw rate (rad/s); other slots are
 ignored. Errors `no_twist_controller` if none is attached.
+
+### `set_twist_control_state`
+
+```json
+{ "op": "set_twist_control_state", "session_id": "uuid-v4",
+  "articulation": "go2",
+  "keys": { "w": true, "s": false, "q": false, "e": false,
+            "a": false, "d": false, "space": false, "shift": true } }
+```
+
+Updates non-physics twist UI state on the articulation's
+`UMjTwistController`: speed-limit display values, dash display, and the
+optional active-key overlay. `keys` is optional for compatibility; when
+omitted, older `dash_active` behavior is preserved.
 
 ### `set_qpos`
 

@@ -215,6 +215,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Discovery")
 	TArray<USceneComponent*> GetRuntimeComponentsOfClass(TSubclassOf<USceneComponent> ComponentClass) const;
 
+	/** Physics-thread-safe access to the twist controller cached during PostSetup. */
+	class UMjTwistController* GetCachedTwistController() const { return CachedTwistController; }
+
 	/**
 	 * @brief Templated helper to find all components of type T belonging to this articulation
 	 * that are NOT marked as 'bIsDefault'. This is the standard way to find simulation-active components.
@@ -471,6 +474,11 @@ protected:
 	 *  the auto-created UMjTwistController) and corrupts nearby heap state. */
 	UPROPERTY(Transient)
 	class UMjArticulationController* CachedController = nullptr;
+
+	/** Twist controller cached on the game thread for observation snapshots.
+	 *  Worker threads must not iterate AActor::OwnedComponents. */
+	UPROPERTY(Transient)
+	class UMjTwistController* CachedTwistController = nullptr;
 
 public:
 	virtual void Tick(float DeltaTime) override;

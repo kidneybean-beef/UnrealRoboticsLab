@@ -48,6 +48,7 @@
 #include "MuJoCo/Components/Bodies/MjBody.h"
 #include "MuJoCo/Components/Sensors/MjCamera.h"
 #include "MuJoCo/Core/MjPhysicsEngine.h"
+#include "MuJoCo/Input/MjTwistController.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Serialization/JsonSerializer.h"
@@ -806,7 +807,12 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjStepServerObservationLevels,
 bool FMjStepServerObservationLevels::RunTest(const FString& Parameters)
 {
 	FMjUESession S;
-	if (!S.Init())
+	UMjTwistController* ConfiguredTwistController = nullptr;
+	if (!S.Init([&ConfiguredTwistController](FMjUESession& Session) {
+			ConfiguredTwistController =
+				NewObject<UMjTwistController>(Session.Robot, TEXT("ObservationTwistController"));
+			ConfiguredTwistController->RegisterComponent();
+		}))
 	{
 		AddError(S.LastError);
 		return false;
@@ -820,6 +826,11 @@ bool FMjStepServerObservationLevels::RunTest(const FString& Parameters)
 		S.Cleanup();
 		return false;
 	}
+
+	TestNotNull(TEXT("Twist controller cached before physics starts"),
+		S.Robot->GetCachedTwistController());
+	TestEqual(TEXT("Cached twist controller is the configured component"),
+		S.Robot->GetCachedTwistController(), ConfiguredTwistController);
 
 	// Minimal: qpos / qvel only.
 	TSharedPtr<FJsonObject> Min = FURLabRpcDispatcher::BuildStepObservations(
@@ -837,6 +848,8 @@ bool FMjStepServerObservationLevels::RunTest(const FString& Parameters)
 			TestFalse(TEXT("Minimal lacks ctrl"), (*Art)->HasField(TEXT("ctrl")));
 			TestFalse(TEXT("Minimal lacks sensors"), (*Art)->HasField(TEXT("sensors")));
 			TestFalse(TEXT("Minimal lacks bodies"), (*Art)->HasField(TEXT("bodies")));
+			TestTrue(TEXT("Minimal keeps cached twist"), (*Art)->HasField(TEXT("twist")));
+			TestTrue(TEXT("Minimal keeps cached actions"), (*Art)->HasField(TEXT("actions")));
 		}
 	}
 
@@ -1732,7 +1745,8 @@ bool FMjStepServerMetaOpReturnsRegistry::RunTest(const FString& Parameters)
 		NamespaceByOp.Contains(TEXT("set_qpos"))
 			&& NamespaceByOp[TEXT("set_qpos")] == TEXT("runtime"));
 	for (const TCHAR* Op : {TEXT("set_mocap_pose"), TEXT("read_mocap_pose"),
-			 TEXT("get_contacts"), TEXT("list_keyframes")})
+			 TEXT("get_contacts"), TEXT("list_keyframes"),
+			 TEXT("get_camera_enabled"), TEXT("set_camera_enabled")})
 	{
 		TestTrue(*FString::Printf(TEXT("%s is in 'runtime' namespace"), Op),
 			NamespaceByOp.Contains(Op) && NamespaceByOp[Op] == TEXT("runtime"));
@@ -1803,6 +1817,101 @@ bool FMjStepServerMetaOpReturnsRegistry::RunTest(const FString& Parameters)
 
 	Server->Stop();
 	Server->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjStepServerCameraEnabledOps,
+	"URLab.StepServer.CameraEnabledOps",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMjStepServerCameraEnabledOps::RunTest(const FString& Parameters)
+{
+	FMjUESession S;
+	if (!S.Init())
+	{
+		AddError(S.LastError);
+		return false;
+	}
+
+	UMjCamera* Camera = NewObject<UMjCamera>(S.Robot, TEXT("RuntimeCamera"));
+	Camera->MjName = TEXT("front_rgb");
+	Camera->CaptureMode = EMjCameraMode::Depth;
+	Camera->DepthNearCm = 25.0f;
+	Camera->DepthFarCm = 4500.0f;
+	Camera->RegisterComponent();
+	Camera->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+	Camera->SetCameraEnabled(true);
+
+	TSharedPtr<FJsonObject> Handshake =
+		FURLabRpcDispatcher::BuildHandshakePayload(
+			S.Manager, TEXT("camera-handshake"), TEXT("urlab/test"));
+	const TArray<TSharedPtr<FJsonValue>>* Articulations = nullptr;
+	Handshake->TryGetArrayField(TEXT("articulations"), Articulations);
+	TestTrue(TEXT("camera handshake has articulation"),
+		Articulations && Articulations->Num() > 0);
+	if (Articulations && Articulations->Num() > 0)
+	{
+		const TSharedPtr<FJsonObject> Articulation = (*Articulations)[0]->AsObject();
+		const TSharedPtr<FJsonObject>* Cameras = nullptr;
+		TestTrue(TEXT("camera_topics present"),
+			Articulation->TryGetObjectField(TEXT("camera_topics"), Cameras));
+		if (Cameras && Cameras->IsValid())
+		{
+			const TSharedPtr<FJsonObject>* CameraJson = nullptr;
+			TestTrue(TEXT("runtime camera advertised"),
+				(*Cameras)->TryGetObjectField(Camera->GetName(), CameraJson));
+			if (CameraJson && CameraJson->IsValid())
+			{
+				TestEqual(TEXT("depth near advertised"),
+					(float)(*CameraJson)->GetNumberField(TEXT("depth_near_cm")),
+					25.0f);
+				TestEqual(TEXT("depth far advertised"),
+					(float)(*CameraJson)->GetNumberField(TEXT("depth_far_cm")),
+					4500.0f);
+			}
+		}
+	}
+
+	FURLabRpcDispatcher* Disp = S.Manager->GetStepDispatcher();
+	Disp->SetActiveSessionIdForTest(TEXT("camera-test"));
+
+	auto Request = [&](const TCHAR* Op, TOptional<bool> Enabled) {
+		TSharedPtr<FJsonObject> Req = MakeShared<FJsonObject>();
+		Req->SetStringField(TEXT("op"), Op);
+		Req->SetStringField(TEXT("session_id"), TEXT("camera-test"));
+		Req->SetStringField(TEXT("articulation"), S.Robot->GetName());
+		Req->SetStringField(TEXT("camera"), TEXT("front_rgb"));
+		if (Enabled.IsSet())
+			Req->SetBoolField(TEXT("enabled"), Enabled.GetValue());
+		return Disp->Dispatch(Req);
+	};
+
+	TSharedPtr<FJsonObject> Disabled =
+		Request(TEXT("set_camera_enabled"), false);
+	TestEqual(TEXT("set reply"),
+		Disabled->GetStringField(TEXT("op")),
+		FString(TEXT("set_camera_enabled_ok")));
+	TestFalse(TEXT("camera disabled by RPC"), Camera->IsCameraEnabled());
+	TestFalse(TEXT("disabled reply state"),
+		Disabled->GetBoolField(TEXT("streaming")));
+
+	TSharedPtr<FJsonObject> Queried =
+		Request(TEXT("get_camera_enabled"), TOptional<bool>());
+	TestEqual(TEXT("get reply"),
+		Queried->GetStringField(TEXT("op")),
+		FString(TEXT("get_camera_enabled_ok")));
+	TestFalse(TEXT("queried disabled state"),
+		Queried->GetBoolField(TEXT("enabled")));
+
+	TSharedPtr<FJsonObject> Enabled =
+		Request(TEXT("set_camera_enabled"), true);
+	TestTrue(TEXT("camera enabled by RPC"), Camera->IsCameraEnabled());
+	TestTrue(TEXT("enabled reply state"),
+		Enabled->GetBoolField(TEXT("streaming")));
+
+	Camera->SetCameraEnabled(false);
+	Camera->DestroyComponent();
+	S.Cleanup();
 	return true;
 }
 

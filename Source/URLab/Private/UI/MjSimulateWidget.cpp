@@ -23,6 +23,7 @@
 #include "UI/MjSimulateWidget.h"
 #include "UI/MjPropertyRow.h"
 #include "UI/MjCameraFeedEntry.h"
+#include "SMjKeyInputOverlay.h"
 #include "MuJoCo/Components/Sensors/MjCamera.h"
 #include "MuJoCo/Core/MjPhysicsEngine.h"
 #include "MuJoCo/Core/MjDebugVisualizer.h"
@@ -47,6 +48,9 @@
 #include "Replay/MjReplayManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Components/CheckBox.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Widgets/Layout/SConstraintCanvas.h"
 
 void UMjSimulateWidget::NativeConstruct()
 {
@@ -252,6 +256,12 @@ void UMjSimulateWidget::NativeConstruct()
 	{
 		SetupDashboard(AAMjManager::GetManager());
 	}
+}
+
+void UMjSimulateWidget::NativeDestruct()
+{
+	RemoveKeyOverlay();
+	Super::NativeDestruct();
 }
 
 void UMjSimulateWidget::SetupDashboard(AAMjManager* InManager)
@@ -462,6 +472,8 @@ void UMjSimulateWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTim
 
 	// Periodically update monitor values
 	UpdateMonitorValues();
+	UpdateTwistDashDisplay();
+	UpdateKeyOverlay();
 
 	// Update live camera feed thumbnails
 	for (UMjCameraFeedEntry* Feed : ActiveCameraFeeds)
@@ -824,6 +836,10 @@ void UMjSimulateWidget::RefreshArticulationControls()
 			OldFeed->UnbindCamera();
 	}
 	ActiveCameraFeeds.Empty();
+	CameraToggleTargets.Empty();
+	TwistForwardSpeedRow = nullptr;
+	TwistStrafeSpeedRow = nullptr;
+	TwistTurnRateRow = nullptr;
 
 	if (ManagerSettingsList)
 	{
@@ -979,6 +995,7 @@ void UMjSimulateWidget::RefreshArticulationControls()
 		AddRow(VisualsBox, TEXT("Global Artic. Collision"), (DV && DV->bGlobalDrawDebugCollision) ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
 		AddRow(VisualsBox, TEXT("Global Artic. group 3"), (DV && DV->bGlobalShowGroup3) ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
 		AddRow(VisualsBox, TEXT("Global Quick Collision"), (DV && DV->bGlobalQuickConvertCollision) ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
+		AddRow(VisualsBox, TEXT("Key Overlay"), bKeyOverlayVisible ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
 
 		if (SelectedArticulation)
 		{
@@ -1241,6 +1258,20 @@ void UMjSimulateWidget::RefreshArticulationControls()
 
 			for (UMjCamera* Cam : Cameras)
 			{
+				const FString ToggleName = FString::Printf(
+					TEXT("%s Enabled"),
+					*UMjCameraFeedEntry::GetCameraDisplayName(Cam));
+				CameraToggleTargets.Add(ToggleName, Cam);
+				AddRow(
+					SecBox,
+					ToggleName,
+					Cam->IsCameraEnabled() ? 1.0f : 0.0f,
+					EMjPropertyType::Toggle,
+					false,
+					FVector2D(0, 1),
+					true,
+					Cam);
+
 				UMjCameraFeedEntry* Entry = CreateWidget<UMjCameraFeedEntry>(this, CameraFeedEntryClass);
 				if (Entry)
 				{
@@ -1265,7 +1296,7 @@ void UMjSimulateWidget::RefreshArticulationControls()
 		UMjTwistController* TC = SelectedArticulation->FindComponentByClass<UMjTwistController>();
 		if (TC)
 		{
-			auto AddTwistRow = [&](UVerticalBox* List, const FString& Name, float Initial, FVector2D range) {
+			auto AddTwistRow = [&](UVerticalBox* List, const FString& Name, float Initial, FVector2D range) -> UMjPropertyRow* {
 				UMjPropertyRow* Row = CreateWidget<UMjPropertyRow>(this, PropertyRowClass);
 				if (Row)
 				{
@@ -1278,13 +1309,14 @@ void UMjSimulateWidget::RefreshArticulationControls()
 						Slot->SetHorizontalAlignment(HAlign_Fill);
 					}
 				}
+				return Row;
 			};
 
 			UVerticalBox* LocoBox = nullptr;
 			CreateSection(ArticulationControlList, TEXT("LOCOMOTION"), LocoBox);
-			AddTwistRow(LocoBox, TEXT("Max Forward Speed"), TC->MaxVx, FVector2D(0.0f, 2.0f));
-			AddTwistRow(LocoBox, TEXT("Max Strafe Speed"), TC->MaxVy, FVector2D(0.0f, 1.0f));
-			AddTwistRow(LocoBox, TEXT("Max Turn Rate"), TC->MaxYawRate, FVector2D(0.0f, 3.14f));
+			TwistForwardSpeedRow = AddTwistRow(LocoBox, TEXT("Max Forward Speed"), TC->MaxVx, FVector2D(0.0f, TC->KeyboardDashMaxVx));
+			TwistStrafeSpeedRow = AddTwistRow(LocoBox, TEXT("Max Strafe Speed"), TC->MaxVy, FVector2D(0.0f, TC->KeyboardDashMaxVy));
+			TwistTurnRateRow = AddTwistRow(LocoBox, TEXT("Max Turn Rate"), TC->MaxYawRate, FVector2D(0.0f, TC->KeyboardDashMaxYawRate));
 		}
 	}
 
@@ -1375,7 +1407,14 @@ void UMjSimulateWidget::HandleManagerOptionChanged(float NewValue, const FString
 	UMjDebugVisualizer* DV = ManagerRef->DebugVisualizer;
 	UMjNetworkManager* NM = ManagerRef->NetworkManager;
 
-	if (OptionName == TEXT("Timestep"))
+	if (TWeakObjectPtr<UMjCamera>* CameraTarget = CameraToggleTargets.Find(OptionName))
+	{
+		if (UMjCamera* Camera = CameraTarget->Get())
+		{
+			Camera->SetCameraEnabled(NewValue > 0.5f);
+		}
+	}
+	else if (OptionName == TEXT("Timestep"))
 	{
 		if (PE)
 		{
@@ -1438,6 +1477,10 @@ void UMjSimulateWidget::HandleManagerOptionChanged(float NewValue, const FString
 			DV->UpdateAllGlobalVisibility();
 		}
 	}
+	else if (OptionName == TEXT("Key Overlay"))
+	{
+		SetKeyOverlayVisible(NewValue > 0.5f);
+	}
 	else if (OptionName == TEXT("Enable All Cameras"))
 	{
 		if (NM)
@@ -1483,6 +1526,104 @@ void UMjSimulateWidget::HandleManagerOptionChanged(float NewValue, const FString
 	{
 		PE->ApplyOptions();
 	}
+}
+
+void UMjSimulateWidget::UpdateTwistDashDisplay()
+{
+	if (!SelectedArticulation)
+		return;
+
+	UMjTwistController* TwistCtrl = SelectedArticulation->FindComponentByClass<UMjTwistController>();
+	if (!TwistCtrl)
+		return;
+
+	const bool bDashHeld = TwistCtrl->ShouldDisplayDashForControlSource(SelectedArticulation->ControlSource);
+
+	auto EffectiveDisplayValue = [bDashHeld](float CurrentValue, float SliderMax) {
+		const float NormalValue = FMath::Max(0.f, CurrentValue);
+		const float MaxValue = FMath::Max(0.f, SliderMax);
+		return bDashHeld ? FMath::Min(NormalValue * 2.f, MaxValue) : NormalValue;
+	};
+
+	if (TwistForwardSpeedRow)
+	{
+		TwistForwardSpeedRow->SetSliderRange(FVector2D(0.0f, FMath::Max(TwistCtrl->MaxVx, TwistCtrl->KeyboardDashMaxVx)));
+		TwistForwardSpeedRow->SetValue(EffectiveDisplayValue(TwistCtrl->MaxVx, TwistCtrl->KeyboardDashMaxVx));
+	}
+	if (TwistStrafeSpeedRow)
+	{
+		TwistStrafeSpeedRow->SetSliderRange(FVector2D(0.0f, FMath::Max(TwistCtrl->MaxVy, TwistCtrl->KeyboardDashMaxVy)));
+		TwistStrafeSpeedRow->SetValue(EffectiveDisplayValue(TwistCtrl->MaxVy, TwistCtrl->KeyboardDashMaxVy));
+	}
+	if (TwistTurnRateRow)
+	{
+		TwistTurnRateRow->SetSliderRange(FVector2D(0.0f, FMath::Max(TwistCtrl->MaxYawRate, TwistCtrl->KeyboardDashMaxYawRate)));
+		TwistTurnRateRow->SetValue(EffectiveDisplayValue(TwistCtrl->MaxYawRate, TwistCtrl->KeyboardDashMaxYawRate));
+	}
+}
+
+void UMjSimulateWidget::SetKeyOverlayVisible(bool bVisible)
+{
+	bKeyOverlayVisible = bVisible;
+
+	if (!bKeyOverlayVisible)
+	{
+		RemoveKeyOverlay();
+		return;
+	}
+
+	if (!KeyInputOverlayWidget.IsValid())
+	{
+		if (!GEngine || !GEngine->GameViewport)
+		{
+			UE_LOG(LogURLab, Warning, TEXT("MjSimulateWidget: cannot show key overlay because the game viewport is unavailable"));
+			return;
+		}
+
+		SAssignNew(KeyInputOverlayWidget, SMjKeyInputOverlay);
+
+		KeyInputOverlayViewportWidget = SNew(SConstraintCanvas)
+			+ SConstraintCanvas::Slot()
+				  .Anchors(FAnchors(0.5f, 1.f))
+				  .Alignment(FVector2D(0.5f, 1.f))
+				  .Offset(FMargin(0.f, -18.f, 132.f, 75.f))
+					  [KeyInputOverlayWidget.ToSharedRef()];
+
+		GEngine->GameViewport->AddViewportWidgetContent(KeyInputOverlayViewportWidget.ToSharedRef(), 10000);
+	}
+
+	if (KeyInputOverlayWidget.IsValid())
+	{
+		UpdateKeyOverlay();
+	}
+}
+
+void UMjSimulateWidget::UpdateKeyOverlay()
+{
+	if (!bKeyOverlayVisible || !KeyInputOverlayWidget.IsValid())
+		return;
+
+	FMjTwistKeyState State;
+	if (SelectedArticulation)
+	{
+		if (UMjTwistController* TwistCtrl = SelectedArticulation->FindComponentByClass<UMjTwistController>())
+		{
+			State = TwistCtrl->GetDisplayKeyState(SelectedArticulation->ControlSource);
+		}
+	}
+
+	KeyInputOverlayWidget->SetKeyState(State);
+}
+
+void UMjSimulateWidget::RemoveKeyOverlay()
+{
+	if (KeyInputOverlayViewportWidget.IsValid() && GEngine && GEngine->GameViewport)
+	{
+		GEngine->GameViewport->RemoveViewportWidgetContent(KeyInputOverlayViewportWidget.ToSharedRef());
+	}
+
+	KeyInputOverlayViewportWidget.Reset();
+	KeyInputOverlayWidget.Reset();
 }
 
 void UMjSimulateWidget::HandleActuatorChanged(float NewValue, const FString& OptionName)
@@ -1557,15 +1698,18 @@ void UMjSimulateWidget::HandleTwistOptionChanged(float NewValue, const FString& 
 
 	if (OptionName == TEXT("Max Forward Speed"))
 	{
-		TwistCtrl->MaxVx = NewValue;
+		TwistCtrl->SetVelocityLimits(NewValue, TwistCtrl->MaxVy, TwistCtrl->MaxYawRate,
+			TwistCtrl->KeyboardDashMaxVx, TwistCtrl->KeyboardDashMaxVy, TwistCtrl->KeyboardDashMaxYawRate);
 	}
 	else if (OptionName == TEXT("Max Strafe Speed"))
 	{
-		TwistCtrl->MaxVy = NewValue;
+		TwistCtrl->SetVelocityLimits(TwistCtrl->MaxVx, NewValue, TwistCtrl->MaxYawRate,
+			TwistCtrl->KeyboardDashMaxVx, TwistCtrl->KeyboardDashMaxVy, TwistCtrl->KeyboardDashMaxYawRate);
 	}
 	else if (OptionName == TEXT("Max Turn Rate"))
 	{
-		TwistCtrl->MaxYawRate = NewValue;
+		TwistCtrl->SetVelocityLimits(TwistCtrl->MaxVx, TwistCtrl->MaxVy, NewValue,
+			TwistCtrl->KeyboardDashMaxVx, TwistCtrl->KeyboardDashMaxVy, TwistCtrl->KeyboardDashMaxYawRate);
 	}
 
 	UE_LOG(LogURLab, Log, TEXT("Twist option '%s' = %.3f"), *OptionName, NewValue);

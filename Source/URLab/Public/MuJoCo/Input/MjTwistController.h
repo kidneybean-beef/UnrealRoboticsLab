@@ -25,14 +25,50 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "InputActionValue.h"
+#include "InputCoreTypes.h"
 #include "MjTwistController.generated.h"
 
 class UInputAction;
 class UInputMappingContext;
 class UEnhancedInputComponent;
 
+USTRUCT(BlueprintType)
+struct URLAB_API FMjTwistKeyState
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bW = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bS = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bQ = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bE = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bA = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bD = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bSpace = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "MuJoCo|Input")
+	bool bShift = false;
+
+	bool AnyPressed() const
+	{
+		return bW || bS || bQ || bE || bA || bD || bSpace || bShift;
+	}
+};
+
 /**
- * Captures WASD/gamepad input and stores twist commands (vx, vy, yaw_rate)
+ * Captures keyboard/gamepad input and stores twist commands (vx, vy, yaw_rate)
  * for broadcasting over ZMQ. Add to an AMjArticulation to enable possession-based control.
  *
  * Thread-safe: game thread writes twist state via input callbacks,
@@ -60,19 +96,37 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Input")
 	TArray<UInputAction*> ActionKeys;
 
+	/** Use code-side keyboard bindings (W/S forward, Q/E strafe, A/D turn,
+	 *  Space brake, Left Shift dash). Disable only for custom projects that
+	 *  want the legacy MoveAction/TurnAction mappings to drive twist directly. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Input")
+	bool bUseRawKeyboardBindings = true;
+
 	// ─── Velocity Limits ───
 
-	/** Maximum forward/backward speed (m/s). Full stick or W/S produces this velocity. */
+	/** Forward/backward speed limit (m/s) for legacy actions and normal keyboard input. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Twist")
-	float MaxVx = 0.8f;
+	float MaxVx = 1.0f;
 
-	/** Maximum strafe speed (m/s). Full stick or A/D produces this velocity. */
+	/** Strafe speed limit (m/s) for legacy actions and normal keyboard input. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Twist")
 	float MaxVy = 0.5f;
 
-	/** Maximum yaw rate (rad/s). Full stick or Q/E produces this rate. */
+	/** Yaw-rate limit (rad/s) for legacy actions and normal keyboard input. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Twist")
 	float MaxYawRate = 1.57f;
+
+	/** Forward/backward speed cap while Left Shift is held. Matches the UI slider right edge. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Twist", meta = (ClampMin = "0.0"))
+	float KeyboardDashMaxVx = 2.0f;
+
+	/** Strafe speed cap while Left Shift is held. Matches the UI slider right edge. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Twist", meta = (ClampMin = "0.0"))
+	float KeyboardDashMaxVy = 1.0f;
+
+	/** Yaw-rate cap while Left Shift is held. Matches the UI slider right edge. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Twist", meta = (ClampMin = "0.0"))
+	float KeyboardDashMaxYawRate = 3.14f;
 
 	// ─── Thread-Safe Accessors ───
 
@@ -92,18 +146,73 @@ public:
 	 *  the bridge's `set_twist` RPC for headless / Python-driven runs. Thread-safe. */
 	void SetTwist(float InVx, float InVy, float InYawRate);
 
+	/** Update speed/rate limits from an external control source. Thread-safe. */
+	void SetVelocityLimits(float InMaxVx, float InMaxVy, float InMaxYawRate,
+		float InKeyboardDashMaxVx, float InKeyboardDashMaxVy, float InKeyboardDashMaxYawRate);
+
+	/** Mirrors remote dash state for UI display when control comes from the web. */
+	void SetExternalDashDisplay(bool bActive);
+
+	/** True when either local keyboard dash or remote web dash display is active. */
+	bool IsDashDisplayActive() const;
+
+	/** True when dash should affect the UI display for the given articulation control source. */
+	bool ShouldDisplayDashForControlSource(uint8 ControlSource) const;
+
+	/** Inject raw keyboard state. Used by code-side key bindings and tests. */
+	void SetKeyboardKeyState(const FKey& Key, bool bPressed);
+
+	/** Mirrors remote/web key state for viewport key displays. */
+	void SetExternalKeyState(const FMjTwistKeyState& InState);
+
+	/** Returns local UE keyboard state. */
+	FMjTwistKeyState GetLocalKeyState() const;
+
+	/** Returns remote/web key state. */
+	FMjTwistKeyState GetExternalKeyState() const;
+
+	/** Returns the key state that should be displayed for the active control source. */
+	FMjTwistKeyState GetDisplayKeyState(uint8 ControlSource) const;
+
 private:
 	// Input handlers
 	void OnMove(const FInputActionValue& Value);
 	void OnMoveCompleted(const FInputActionValue& Value);
 	void OnTurn(const FInputActionValue& Value);
 	void OnTurnCompleted(const FInputActionValue& Value);
+	void OnForwardPressed();
+	void OnForwardReleased();
+	void OnBackwardPressed();
+	void OnBackwardReleased();
+	void OnStrafeLeftPressed();
+	void OnStrafeLeftReleased();
+	void OnStrafeRightPressed();
+	void OnStrafeRightReleased();
+	void OnTurnLeftPressed();
+	void OnTurnLeftReleased();
+	void OnTurnRightPressed();
+	void OnTurnRightReleased();
+	void OnBrakePressed();
+	void OnBrakeReleased();
+	void OnDashPressed();
+	void OnDashReleased();
 	void OnActionPressed(const FInputActionValue& Value, int32 Index);
 	void OnActionReleased(const FInputActionValue& Value, int32 Index);
+	void RecomputeKeyboardTwistLocked();
 
 	mutable FCriticalSection TwistMutex;
 	float Vx = 0.f;
 	float Vy = 0.f;
 	float YawRate = 0.f;
 	int32 ActionBitmask = 0;
+	bool bKeyboardForward = false;
+	bool bKeyboardBackward = false;
+	bool bKeyboardStrafeLeft = false;
+	bool bKeyboardStrafeRight = false;
+	bool bKeyboardTurnLeft = false;
+	bool bKeyboardTurnRight = false;
+	bool bKeyboardBrake = false;
+	bool bKeyboardDash = false;
+	bool bExternalDashDisplay = false;
+	FMjTwistKeyState ExternalKeyState;
 };
