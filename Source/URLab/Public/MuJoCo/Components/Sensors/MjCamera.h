@@ -406,11 +406,15 @@ protected:
 		FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void OnRegister() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
 
 private:
 	friend class FMjCameraSegRecoversFromEarlyEmptyPool;
 	friend class FMjCameraCaptureRateStatusAndSourceFps;
 	friend class FMjCameraAutoReadbackSlots;
+	friend class FMjCameraUsesSpatialPostProcessVolumes;
 
 	struct FCameraRateCounter
 	{
@@ -421,7 +425,8 @@ private:
 	};
 
 	// ---- Internal helpers ----
-	void SetupRenderTarget();
+	bool SetupRenderTarget();
+	void ApplyCaptureProjection(bool bResetTemporalHistory);
 	void RegisterWithStreamingManager();
 	void PollReadbackCompletion(double NowSeconds);
 	void RecordCaptureRequestMetric(double NowSeconds);

@@ -31,7 +31,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
-#include "Engine/PostProcessVolume.h"
+#include "Engine/RendererSettings.h"
 #include "EngineUtils.h"
 #include "MuJoCo/Utils/MjUtils.h"
 #include "MuJoCo/Utils/MjXmlUtils.h"
@@ -64,6 +64,46 @@ constexpr int32 MinReadbackPipelineCapacity = 1;
 constexpr int32 MaxReadbackPipelineCapacity = 8;
 constexpr double AutoReadbackTuneIntervalSeconds = 2.0;
 constexpr double AutoReadbackShrinkStableSeconds = 10.0;
+constexpr float DefaultVerticalFovDegrees = 45.0f;
+constexpr float MinPerspectiveFovDegrees = 0.01f;
+constexpr float MaxPerspectiveFovDegrees = 179.0f;
+
+bool TryGetConfiguredResolution(const TArray<int32>& Resolution, FIntPoint& OutResolution)
+{
+	if (Resolution.Num() < 2 || Resolution[0] <= 0 || Resolution[1] <= 0)
+	{
+		return false;
+	}
+	OutResolution = FIntPoint(Resolution[0], Resolution[1]);
+	return true;
+}
+
+float SanitizeVerticalFov(float VerticalFovDegrees)
+{
+	if (!FMath::IsFinite(VerticalFovDegrees) || VerticalFovDegrees <= 0.0f)
+	{
+		return DefaultVerticalFovDegrees;
+	}
+	return FMath::Clamp(
+		VerticalFovDegrees,
+		MinPerspectiveFovDegrees,
+		MaxPerspectiveFovDegrees);
+}
+
+float VerticalToHorizontalFov(float VerticalFovDegrees, FIntPoint Resolution)
+{
+	const float SafeVerticalFov = SanitizeVerticalFov(VerticalFovDegrees);
+	const float AspectRatio = static_cast<float>(Resolution.X)
+		/ static_cast<float>(Resolution.Y);
+	const float HalfVerticalRadians = FMath::DegreesToRadians(SafeVerticalFov) * 0.5f;
+	const float HorizontalRadians = 2.0f * FMath::Atan(
+		FMath::Tan(HalfVerticalRadians) * AspectRatio);
+	return FMath::Clamp(
+		FMath::RadiansToDegrees(HorizontalRadians),
+		MinPerspectiveFovDegrees,
+		MaxPerspectiveFovDegrees);
+}
+
 } // namespace
 
 /**
@@ -494,6 +534,42 @@ UMjDebugVisualizer* FindDebugVisualizer(UWorld* FallbackWorld = nullptr)
 	}
 	return nullptr;
 }
+void RestoreProjectLightingForRealCapture(USceneCaptureComponent2D* CaptureComponent)
+{
+	if (!CaptureComponent)
+	{
+		return;
+	}
+
+	const URendererSettings* RendererSettings = GetDefault<URendererSettings>();
+	if (!RendererSettings)
+	{
+		return;
+	}
+
+	FPostProcessSettings& Settings = CaptureComponent->PostProcessSettings;
+	if (!Settings.bOverride_DynamicGlobalIlluminationMethod)
+	{
+		Settings.bOverride_DynamicGlobalIlluminationMethod = true;
+		Settings.DynamicGlobalIlluminationMethod =
+			RendererSettings->DynamicGlobalIllumination;
+	}
+	if (!Settings.bOverride_ReflectionMethod)
+	{
+		Settings.bOverride_ReflectionMethod = true;
+		Settings.ReflectionMethod = RendererSettings->Reflections;
+	}
+
+	const bool bUsesLumen =
+		Settings.DynamicGlobalIlluminationMethod
+			== EDynamicGlobalIlluminationMethod::Lumen
+		|| Settings.ReflectionMethod == EReflectionMethod::Lumen;
+	if (bUsesLumen && !Settings.bOverride_LumenSurfaceCacheResolution)
+	{
+		Settings.bOverride_LumenSurfaceCacheResolution = true;
+		Settings.LumenSurfaceCacheResolution = 1.0f;
+	}
+}
 } // namespace
 
 UMjCamera::UMjCamera()
@@ -526,11 +602,12 @@ UMjCamera::UMjCamera()
 		CaptureComponent->bAlwaysPersistRenderingState = true;
 		CaptureComponent->MaxViewDistanceOverride = -1.0f;
 
-		// SceneCaptureComponent2D does NOT automatically respect scene Post Process Volumes.
-		// We set PostProcessBlendWeight=1 so the component's own PostProcessSettings are used.
-		// At BeginPlay, we copy settings from the scene's PPV to match the viewport look.
+		// SceneCaptureRendering blends world post-process volumes at this camera's
+		// location. Component settings are reserved for URLab's explicit sensor
+		// overrides, such as restoring project GI for Real cameras.
 		CaptureComponent->PostProcessBlendWeight = 1.0f;
 		CaptureComponent->bUseRayTracingIfEnabled = false;
+		CaptureComponent->ShowFlags.SetMotionBlur(false);
 
 		CaptureComponent->bHiddenInGame = true;
 	}
@@ -539,10 +616,7 @@ UMjCamera::UMjCamera()
 void UMjCamera::OnRegister()
 {
 	Super::OnRegister();
-	if (CaptureComponent)
-	{
-		CaptureComponent->FOVAngle = fovy;
-	}
+	ApplyCaptureProjection(/*bResetTemporalHistory=*/false);
 }
 
 void UMjCamera::BeginPlay()
@@ -553,23 +627,6 @@ void UMjCamera::BeginPlay()
 	{
 		if (Manager->NetworkManager)
 			Manager->NetworkManager->RegisterCamera(this);
-	}
-
-	// Copy post-process settings from the scene's Post Process Volume(s)
-	// so the capture component matches the viewport look.
-	if (CaptureComponent && GetWorld())
-	{
-		for (TActorIterator<APostProcessVolume> It(GetWorld()); It; ++It)
-		{
-			APostProcessVolume* PPV = *It;
-			if (PPV && PPV->bEnabled)
-			{
-				CaptureComponent->PostProcessSettings = PPV->Settings;
-				CaptureComponent->PostProcessBlendWeight = 1.0f;
-				UE_LOG(LogURLab, Log, TEXT("[MjCamera] Copied post-process settings from '%s'"), *PPV->GetName());
-				break; // Use the first enabled PPV
-			}
-		}
 	}
 
 	SetCameraEnabled(bStartEnabled);
@@ -593,6 +650,22 @@ void UMjCamera::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	Super::EndPlay(EndPlayReason);
 }
 
+#if WITH_EDITOR
+void UMjCamera::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+
+	const FName PropertyName = PropertyChangedEvent.GetPropertyName();
+	const FName MemberPropertyName = PropertyChangedEvent.GetMemberPropertyName();
+	if (PropertyName == GET_MEMBER_NAME_CHECKED(UMjCamera, fovy)
+		|| MemberPropertyName == GET_MEMBER_NAME_CHECKED(UMjCamera, fovy)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UMjCamera, resolution)
+		|| MemberPropertyName == GET_MEMBER_NAME_CHECKED(UMjCamera, resolution))
+	{
+		ApplyCaptureProjection(/*bResetTemporalHistory=*/true);
+	}
+}
+#endif
 void UMjCamera::TickComponent(float DeltaTime, ELevelTick TickType,
 	FActorComponentTickFunction* ThisTickFunction)
 {
@@ -907,24 +980,79 @@ void UMjCamera::DrainPendingReadbacks()
 // Streaming setup
 // ---------------------------------------------------------------------------
 
-void UMjCamera::SetupRenderTarget()
+void UMjCamera::ApplyCaptureProjection(bool bResetTemporalHistory)
 {
+	if (!CaptureComponent)
+	{
+		return;
+	}
+
+	FIntPoint ConfiguredResolution;
+	if (!TryGetConfiguredResolution(resolution, ConfiguredResolution))
+	{
+		UE_LOG(LogURLabImport, Error,
+			TEXT("[MjCamera] '%s' has invalid resolution; expected two positive values."),
+			*MjName);
+		return;
+	}
+
+	const float SafeVerticalFov = SanitizeVerticalFov(fovy);
+	CaptureComponent->FOVAngle = VerticalToHorizontalFov(
+		SafeVerticalFov, ConfiguredResolution);
+	if (bResetTemporalHistory)
+	{
+		CaptureComponent->bCameraCutThisFrame = true;
+	}
+}
+
+bool UMjCamera::SetupRenderTarget()
+{
+	FIntPoint ConfiguredResolution;
+	if (!CaptureComponent
+		|| !TryGetConfiguredResolution(resolution, ConfiguredResolution))
+	{
+		UE_LOG(LogURLabImport, Error,
+			TEXT("[MjCamera] '%s' cannot start: resolution must contain two positive values."),
+			*MjName);
+		return false;
+	}
+
+	ApplyCaptureProjection(/*bResetTemporalHistory=*/true);
+
 	UTextureRenderTarget2D* RT = NewObject<UTextureRenderTarget2D>(this);
 
 	const bool bDepthMode = (CaptureMode == EMjCameraMode::Depth);
+	const bool bRealMode = (CaptureMode == EMjCameraMode::Real);
 	if (bDepthMode)
 	{
 		RT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_R32f;
-		RT->InitCustomFormat(resolution[0], resolution[1], PF_R32_FLOAT, /*bForceLinearGamma=*/true);
+		RT->InitCustomFormat(
+			ConfiguredResolution.X, ConfiguredResolution.Y,
+			PF_R32_FLOAT, /*bForceLinearGamma=*/true);
+	}
+	else if (bRealMode)
+	{
+		// FinalColorLDR is the display-referred sensor product. Keep the target
+		// sRGB too: this makes the FColor readback a declared BGRA8 sRGB payload,
+		// rather than a linear image that downstream consumers must gamma-correct.
+		RT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA8_SRGB;
+		RT->InitCustomFormat(
+			ConfiguredResolution.X, ConfiguredResolution.Y,
+			PF_B8G8R8A8, /*bForceLinearGamma=*/false);
+		// A nonzero TargetGamma overrides the target's native sRGB behavior.
+		// Leave it unset so the render target owns the display transfer contract.
+		RT->TargetGamma = 0.0f;
 	}
 	else
 	{
 		RT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA8;
-		RT->InitCustomFormat(resolution[0], resolution[1], PF_B8G8R8A8, /*bForceLinearGamma=*/true);
+		RT->InitCustomFormat(
+			ConfiguredResolution.X, ConfiguredResolution.Y,
+			PF_B8G8R8A8, /*bForceLinearGamma=*/true);
 	}
 
 	RT->bGPUSharedFlag = true;
-	if (GEngine)
+	if (!bRealMode && GEngine)
 	{
 		RT->TargetGamma = GEngine->GetDisplayGamma();
 	}
@@ -955,17 +1083,23 @@ void UMjCamera::SetupRenderTarget()
 
 		case EMjCameraMode::Real:
 		default:
-			CaptureComponent->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
+			// UE disables dynamic GI and reflections for independent scene
+			// captures unless the component explicitly overrides them. Restore
+			// the project's active methods so shadow fill matches gameplay.
+			RestoreProjectLightingForRealCapture(CaptureComponent);
+			CaptureComponent->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
 			CaptureComponent->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
 			break;
 	}
 
 	RenderTarget = RT;
 	UE_LOG(LogURLabImport, Log,
-		TEXT("[MjCamera] '%s' RT created mode=%s (%dx%d)"),
+		TEXT("[MjCamera] '%s' RT created mode=%s (%dx%d) fovy=%.3f hfov=%.3f"),
 		*MjName,
 		*UEnum::GetValueAsString(CaptureMode),
-		resolution[0], resolution[1]);
+		ConfiguredResolution.X, ConfiguredResolution.Y,
+		SanitizeVerticalFov(fovy), CaptureComponent->FOVAngle);
+	return true;
 }
 
 void UMjCamera::RefreshHiddenComponentsFromSegPools()
@@ -1139,8 +1273,13 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 	{
 		if (!RenderTarget)
 		{
-			SetupRenderTarget();
+			if (!SetupRenderTarget())
+			{
+				bStreamingEnabled = false;
+				return;
+			}
 		}
+		ApplyCaptureProjection(/*bResetTemporalHistory=*/true);
 
 		// Seg modes: subscribe to the shared sibling-mesh pool and point
 		// ShowOnlyComponents at it. Pool is built lazily on first subscriber.
@@ -1162,8 +1301,6 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 		EnsureBroadcastWorkers();
 		if (CaptureComponent)
 		{
-			CaptureComponent->FOVAngle = fovy;
-
 			// CRITICAL: SetVisibility(true) must be called to allow the component
 			// to dispatch scene capture updates. bHiddenInGame alone is not sufficient —
 			// the capture system checks IsVisible() each frame.
@@ -1649,8 +1786,5 @@ void UMjCamera::ImportFromXml(const FXmlNode* Node, const FMjCompilerSettings& C
 		fovy = 45.0f;
 	}
 
-	if (CaptureComponent)
-	{
-		CaptureComponent->FOVAngle = fovy;
-	}
+	ApplyCaptureProjection(/*bResetTemporalHistory=*/true);
 }

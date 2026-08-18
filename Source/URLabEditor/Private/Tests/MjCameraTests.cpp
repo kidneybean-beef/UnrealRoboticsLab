@@ -30,8 +30,10 @@
 #include "Components/Image.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/PostProcessVolume.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/RendererSettings.h"
 #include "UObject/ConstructorHelpers.h"
 
 namespace
@@ -141,11 +143,12 @@ bool FMjCameraFeedRebindsAfterRestart::RunTest(const FString& Parameters)
 }
 
 // ============================================================================
-// URLab.Camera.RealMode_ConfiguresFinalColorBGRA
-//   Default Real mode → RT is RGBA8, CaptureSource is SCS_FinalToneCurveHDR.
+// URLab.Camera.RealMode_UsesIndependentCapturePath
+//   Real cameras use URLab's immediate SceneCapture path. Main-view-family
+//   rendering is incompatible with the capture-then-readback sequence.
 // ============================================================================
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraRealModeConfig,
-	"URLab.Camera.RealMode_ConfiguresFinalColorBGRA",
+	"URLab.Camera.RealMode_UsesIndependentCapturePath",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
 bool FMjCameraRealModeConfig::RunTest(const FString& Parameters)
@@ -169,15 +172,61 @@ bool FMjCameraRealModeConfig::RunTest(const FString& Parameters)
 		S.Cleanup();
 		return false;
 	}
-	TestEqual(TEXT("RT format"), (int32)Cam->RenderTarget->RenderTargetFormat, (int32)ETextureRenderTargetFormat::RTF_RGBA8);
+	TestEqual(TEXT("RT format"),
+		(int32)Cam->RenderTarget->RenderTargetFormat,
+		(int32)ETextureRenderTargetFormat::RTF_RGBA8_SRGB);
+	TestTrue(TEXT("RT keeps the display-referred sRGB camera contract"), Cam->RenderTarget->IsSRGB());
+	TestEqual(TEXT("RT leaves target gamma to the sRGB target"),
+		Cam->RenderTarget->TargetGamma, 0.0f);
 
 	if (TestNotNull(TEXT("capture component"), Cam->CaptureComponent))
 	{
 		TestEqual(TEXT("capture source"),
 			(int32)Cam->CaptureComponent->CaptureSource,
-			(int32)ESceneCaptureSource::SCS_FinalToneCurveHDR);
+			(int32)ESceneCaptureSource::SCS_FinalColorLDR);
 		TestFalse(TEXT("streaming uses explicit rate-limited captures"),
 			Cam->CaptureComponent->bCaptureEveryFrame);
+		TestFalse(TEXT("Real camera renders independently of the main view family"),
+			Cam->CaptureComponent->bMainViewFamily);
+		TestFalse(TEXT("Real camera retains its sensor resolution"),
+			Cam->CaptureComponent->bMainViewResolution);
+		TestFalse(TEXT("Real camera retains its robot-head pose"),
+			Cam->CaptureComponent->bMainViewCamera);
+		TestFalse(TEXT("Real camera does not request unavailable main-view post processing"),
+			Cam->CaptureComponent->bInheritMainViewCameraPostProcessSettings);
+		TestFalse(TEXT("Real camera leaves Temporal AA at SceneCapture's native default"),
+			Cam->CaptureComponent->ShowFlags.TemporalAA);
+		TestFalse(TEXT("Real camera keeps motion blur disabled"),
+			Cam->CaptureComponent->ShowFlags.MotionBlur);
+
+		const URendererSettings* RendererSettings = GetDefault<URendererSettings>();
+		if (TestNotNull(TEXT("renderer settings"), RendererSettings))
+		{
+			const FPostProcessSettings& Settings =
+				Cam->CaptureComponent->PostProcessSettings;
+			TestTrue(TEXT("Real camera restores project dynamic GI"),
+				Settings.bOverride_DynamicGlobalIlluminationMethod);
+			TestEqual(TEXT("Real camera GI matches project"),
+				(int32)Settings.DynamicGlobalIlluminationMethod.GetValue(),
+				(int32)RendererSettings->DynamicGlobalIllumination.GetValue());
+			TestTrue(TEXT("Real camera restores project reflections"),
+				Settings.bOverride_ReflectionMethod);
+			TestEqual(TEXT("Real camera reflections match project"),
+				(int32)Settings.ReflectionMethod.GetValue(),
+				(int32)RendererSettings->Reflections.GetValue());
+
+			const bool bUsesLumen =
+				Settings.DynamicGlobalIlluminationMethod
+					== EDynamicGlobalIlluminationMethod::Lumen
+				|| Settings.ReflectionMethod == EReflectionMethod::Lumen;
+			if (bUsesLumen)
+			{
+				TestTrue(TEXT("Real camera restores main-view Lumen cache scale"),
+					Settings.bOverride_LumenSurfaceCacheResolution);
+				TestEqual(TEXT("Real camera Lumen cache scale"),
+					Settings.LumenSurfaceCacheResolution, 1.0f);
+			}
+		}
 	}
 	TestEqual(TEXT("default capture rate"), Cam->CaptureRateHz, 30.0f);
 	TestTrue(TEXT("camera starts enabled by default"), Cam->bStartEnabled);
@@ -191,6 +240,130 @@ bool FMjCameraRealModeConfig::RunTest(const FString& Parameters)
 	TestTrue(TEXT("runtime camera switch is on"), Cam->IsCameraEnabled());
 	TestTrue(TEXT("enabled camera resumes streaming"), Cam->IsStreamingActive());
 	TestNotNull(TEXT("enabled camera recreates render target"), Cam->RenderTarget);
+
+	S.Cleanup();
+	return true;
+}
+
+// ============================================================================
+// URLab.Camera.RealMode_UsesSpatialPostProcessVolumes
+//   SceneCapture must evaluate volumes at its own ViewOrigin instead of copying
+//   whichever enabled volume happens to be found first at BeginPlay.
+// ============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraUsesSpatialPostProcessVolumes,
+	"URLab.Camera.RealMode_UsesSpatialPostProcessVolumes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMjCameraUsesSpatialPostProcessVolumes::RunTest(const FString& Parameters)
+{
+	FMjUESession S;
+	if (!S.Init())
+	{
+		AddError(FString::Printf(TEXT("FMjUESession::Init failed: %s"), *S.LastError));
+		return false;
+	}
+
+	APostProcessVolume* Volume = S.World->SpawnActor<APostProcessVolume>();
+	if (!TestNotNull(TEXT("post-process volume"), Volume))
+	{
+		S.Cleanup();
+		return false;
+	}
+	Volume->bEnabled = true;
+	Volume->Settings.bOverride_VignetteIntensity = true;
+	Volume->Settings.VignetteIntensity = 0.93f;
+
+	UMjCamera* Cam = NewObject<UMjCamera>(S.Robot, TEXT("SpatialPostProcessCamera"));
+	Cam->bStartEnabled = false;
+	Cam->RegisterComponent();
+	Cam->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+	Cam->BeginPlay();
+
+	TestFalse(TEXT("BeginPlay does not copy an arbitrary volume override"),
+		Cam->CaptureComponent->PostProcessSettings.bOverride_VignetteIntensity);
+
+	Cam->DestroyComponent();
+	Volume->Destroy();
+	S.Cleanup();
+	return true;
+}
+
+// ============================================================================
+// URLab.Camera.Projection_UsesVerticalFovForEveryMode
+//   MuJoCo fovy is vertical; SceneCaptureComponent2D expects horizontal FOV.
+// ============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraProjectionUsesVerticalFov,
+	"URLab.Camera.Projection_UsesVerticalFovForEveryMode",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMjCameraProjectionUsesVerticalFov::RunTest(const FString& Parameters)
+{
+	FMjUESession S;
+	if (!S.Init())
+	{
+		AddError(FString::Printf(TEXT("FMjUESession::Init failed: %s"), *S.LastError));
+		return false;
+	}
+
+	const EMjCameraMode Modes[] = {
+		EMjCameraMode::Real,
+		EMjCameraMode::Depth,
+		EMjCameraMode::SemanticSegmentation,
+		EMjCameraMode::InstanceSegmentation,
+	};
+	constexpr float ExpectedHorizontalFov = 106.2602f;
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Modes); ++Index)
+	{
+		UMjCamera* Cam = NewObject<UMjCamera>(
+			S.Robot, *FString::Printf(TEXT("ProjectionCamera_%d"), Index));
+		Cam->CaptureMode = Modes[Index];
+		Cam->fovy = 90.0f;
+		Cam->resolution = {640, 480};
+		Cam->RegisterComponent();
+		Cam->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+		Cam->SetStreamingEnabled(true);
+
+		TestTrue(
+			*FString::Printf(TEXT("mode %d converts vertical FOV"), Index),
+			Cam->CaptureComponent
+				&& FMath::IsNearlyEqual(
+					Cam->CaptureComponent->FOVAngle,
+					ExpectedHorizontalFov,
+					0.001f));
+		Cam->SetStreamingEnabled(false);
+		Cam->DestroyComponent();
+	}
+
+	UMjCamera* SquareCam = NewObject<UMjCamera>(S.Robot, TEXT("SquareProjectionCamera"));
+	SquareCam->fovy = 90.0f;
+	SquareCam->resolution = {640, 640};
+	SquareCam->RegisterComponent();
+	SquareCam->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+	SquareCam->SetStreamingEnabled(true);
+	TestTrue(TEXT("square image preserves numerical FOV"),
+		SquareCam->CaptureComponent
+			&& FMath::IsNearlyEqual(SquareCam->CaptureComponent->FOVAngle, 90.0f, 0.001f));
+	SquareCam->SetStreamingEnabled(false);
+	SquareCam->DestroyComponent();
+
+	UMjCamera* InvalidCam = NewObject<UMjCamera>(S.Robot, TEXT("InvalidProjectionCamera"));
+	InvalidCam->resolution = {0, 480};
+	AddExpectedError(
+		TEXT("has invalid resolution; expected two positive values"),
+		EAutomationExpectedErrorFlags::Contains,
+		1);
+	AddExpectedError(
+		TEXT("cannot start: resolution must contain two positive values"),
+		EAutomationExpectedErrorFlags::Contains,
+		1);
+	InvalidCam->RegisterComponent();
+	InvalidCam->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+	InvalidCam->SetStreamingEnabled(true);
+	TestFalse(TEXT("invalid resolution does not start streaming"),
+		InvalidCam->IsStreamingActive());
+	TestNull(TEXT("invalid resolution does not allocate a target"),
+		InvalidCam->RenderTarget);
+	InvalidCam->DestroyComponent();
 
 	S.Cleanup();
 	return true;
@@ -232,6 +405,8 @@ bool FMjCameraDepthModeConfig::RunTest(const FString& Parameters)
 		TestEqual(TEXT("capture source"),
 			(int32)Cam->CaptureComponent->CaptureSource,
 			(int32)ESceneCaptureSource::SCS_SceneDepth);
+		TestFalse(TEXT("depth camera disables temporal AA"),
+			Cam->CaptureComponent->ShowFlags.TemporalAA);
 		TestTrue(TEXT("near clip overridden"), Cam->CaptureComponent->bOverride_CustomNearClippingPlane);
 		// Frustum near clip is fixed at 0.1 cm for every capture mode to
 		// stop internal robot geometry from intruding on the view. The
@@ -288,13 +463,12 @@ bool FMjCameraRgbAndDepthStreamTogether::RunTest(const FString& Parameters)
 		TestEqual(
 			TEXT("RGB target format"),
 			(int32)RgbCamera->RenderTarget->RenderTargetFormat,
-			(int32)ETextureRenderTargetFormat::RTF_RGBA8);
+			(int32)ETextureRenderTargetFormat::RTF_RGBA8_SRGB);
 		TestEqual(
 			TEXT("depth target format"),
 			(int32)DepthCamera->RenderTarget->RenderTargetFormat,
 			(int32)ETextureRenderTargetFormat::RTF_R32f);
 	}
-
 	// Exercise PIE-stop ordering: a depth readback may still be in flight when
 	// streaming is disabled and render resources begin teardown.
 	DepthCamera->RequestReadback();
@@ -310,7 +484,7 @@ bool FMjCameraRgbAndDepthStreamTogether::RunTest(const FString& Parameters)
 // ============================================================================
 // URLab.Camera.ModeCycle_RebuildsRenderTarget
 //   Toggling streaming off then on after a mode change rebuilds the RT with
-//   the new format. Real → Depth should switch RTF_RGBA8 → RTF_R32f.
+//   the new format. Real → Depth should switch RTF_RGBA8_SRGB → RTF_R32f.
 // ============================================================================
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraModeCycleRebuildsRT,
 	"URLab.Camera.ModeCycle_RebuildsRenderTarget",
@@ -331,7 +505,9 @@ bool FMjCameraModeCycleRebuildsRT::RunTest(const FString& Parameters)
 		S.Cleanup();
 		return false;
 	}
-	TestEqual(TEXT("initial format"), (int32)Cam->RenderTarget->RenderTargetFormat, (int32)ETextureRenderTargetFormat::RTF_RGBA8);
+	TestEqual(TEXT("initial format"),
+		(int32)Cam->RenderTarget->RenderTargetFormat,
+		(int32)ETextureRenderTargetFormat::RTF_RGBA8_SRGB);
 
 	Cam->SetStreamingEnabled(false);
 	TestNull(TEXT("RT cleared after disable"), Cam->RenderTarget);
@@ -659,6 +835,8 @@ bool FMjCameraSegWiresShowOnly::RunTest(const FString& Parameters)
 	TestEqual(TEXT("primitive render mode"),
 		(int32)Cam->CaptureComponent->PrimitiveRenderMode,
 		(int32)ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList);
+	TestFalse(TEXT("segmentation camera disables temporal AA"),
+		Cam->CaptureComponent->ShowFlags.TemporalAA);
 	TestTrue(TEXT("ShowOnlyComponents populated"),
 		Cam->CaptureComponent->ShowOnlyComponents.Num() > 0);
 
