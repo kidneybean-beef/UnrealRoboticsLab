@@ -112,6 +112,16 @@ void UMjPropertyRow::InitializeProperty(const FString& InName, EMjPropertyType I
 	}
 }
 
+void UMjPropertyRow::SetIntegerValue(bool bInIntegerValue)
+{
+	bIntegerValue = bInIntegerValue;
+	if (PropertySlider)
+	{
+		PropertySlider->SetStepSize(bIntegerValue ? 1.0f : 0.01f);
+		SetValue(PropertySlider->GetValue());
+	}
+}
+
 void UMjPropertyRow::SetSliderRange(FVector2D range)
 {
 	if (PropertySlider)
@@ -123,31 +133,50 @@ void UMjPropertyRow::SetSliderRange(FVector2D range)
 		}
 		PropertySlider->SetMinValue(range.X);
 		PropertySlider->SetMaxValue(range.Y);
+		if (bIntegerValue)
+		{
+			PropertySlider->SetStepSize(1.0f);
+		}
 	}
+}
+
+float UMjPropertyRow::QuantizeValue(float Value) const
+{
+	return bIntegerValue ? FMath::RoundToFloat(Value) : Value;
+}
+
+FString UMjPropertyRow::FormatValue(float Value) const
+{
+	if (bIntegerValue)
+	{
+		return FString::Printf(TEXT("%d"), FMath::RoundToInt(Value));
+	}
+	return FString::Printf(TEXT("%8.3f"), Value);
 }
 
 void UMjPropertyRow::SetValue(float NewValue)
 {
 	TGuardValue<bool> GuardSuppress(bSuppressValueChanged, true);
+	const float DisplayValue = QuantizeValue(NewValue);
 
 	if (PropertyType == EMjPropertyType::Slider && PropertySlider)
 	{
-		PropertySlider->SetValue(NewValue);
+		PropertySlider->SetValue(DisplayValue);
 	}
 	else if (PropertyType == EMjPropertyType::Toggle && PropertyToggle)
 	{
-		PropertyToggle->SetCheckedState(NewValue > 0.5f ? ECheckBoxState::Checked : ECheckBoxState::Unchecked);
+		PropertyToggle->SetCheckedState(DisplayValue > 0.5f ? ECheckBoxState::Checked : ECheckBoxState::Unchecked);
 	}
 
 	if (ValueDisplay)
 	{
 		if (PropertyType == EMjPropertyType::Toggle)
 		{
-			ValueDisplay->SetText(FText::FromString(NewValue > 0.5f ? TEXT("ON") : TEXT("OFF")));
+			ValueDisplay->SetText(FText::FromString(DisplayValue > 0.5f ? TEXT("ON") : TEXT("OFF")));
 		}
 		else if (PropertyType != EMjPropertyType::Header)
 		{
-			ValueDisplay->SetText(FText::FromString(FString::Printf(TEXT("%8.3f"), NewValue)));
+			ValueDisplay->SetText(FText::FromString(FormatValue(DisplayValue)));
 		}
 	}
 }
@@ -159,11 +188,18 @@ void UMjPropertyRow::HandleSliderChanged(float Value)
 		if (bSuppressValueChanged)
 			return;
 
+		const float DisplayValue = QuantizeValue(Value);
+		if (bIntegerValue && PropertySlider && !FMath::IsNearlyEqual(Value, DisplayValue))
+		{
+			TGuardValue<bool> GuardSuppress(bSuppressValueChanged, true);
+			PropertySlider->SetValue(DisplayValue);
+		}
+
 		if (ValueDisplay)
 		{
-			ValueDisplay->SetText(FText::FromString(FString::Printf(TEXT("%8.3f"), Value)));
+			ValueDisplay->SetText(FText::FromString(FormatValue(DisplayValue)));
 		}
-		OnValueChanged.Broadcast(Value, PropertyName);
+		OnValueChanged.Broadcast(DisplayValue, PropertyName);
 	}
 }
 

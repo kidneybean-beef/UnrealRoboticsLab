@@ -30,6 +30,7 @@
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "HAL/PlatformTime.h"
 #include "Engine/PostProcessVolume.h"
 #include "EngineUtils.h"
 #include "MuJoCo/Utils/MjUtils.h"
@@ -56,6 +57,14 @@ static TAutoConsoleVariable<int32> CVarURLabCameraGpuReadback(
 	TEXT(" 0: Disable readback (diagnostic; previews still render, external frames stop)\n")
 	TEXT(" 1: Enable readback (default)"),
 	ECVF_Default);
+
+namespace
+{
+constexpr int32 MinReadbackPipelineCapacity = 1;
+constexpr int32 MaxReadbackPipelineCapacity = 8;
+constexpr double AutoReadbackTuneIntervalSeconds = 2.0;
+constexpr double AutoReadbackShrinkStableSeconds = 10.0;
+} // namespace
 
 /**
  * Asynchronous raw GPU readback for BGRA8 and float32 camera targets.
@@ -589,7 +598,11 @@ void UMjCamera::TickComponent(float DeltaTime, ELevelTick TickType,
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-	PollReadbackCompletion();
+	const double NowSeconds = FPlatformTime::Seconds();
+	PollReadbackCompletion(NowSeconds);
+	RefreshSourceFpsTimeout(NowSeconds);
+	RefreshDebugMetricTimeouts(NowSeconds);
+	UpdateAutoReadbackSlots(NowSeconds);
 
 	if (bStreamingEnabled && CaptureComponent && CaptureComponent->TextureTarget)
 	{
@@ -599,15 +612,19 @@ void UMjCamera::TickComponent(float DeltaTime, ELevelTick TickType,
 		// (IStreamingManager uses timeout-based decay).
 		RegisterWithStreamingManager();
 
-		const float CaptureInterval = 1.0f / FMath::Max(CaptureRateHz, 1.0f);
+		const bool bUncappedCaptureRate = CaptureRateHz <= 0.0f;
+		const float CaptureInterval = bUncappedCaptureRate
+										  ? 0.0f
+										  : 1.0f / CaptureRateHz;
 		CaptureAccumulatorSeconds += FMath::Max(DeltaTime, 0.0f);
-		if (CaptureAccumulatorSeconds >= CaptureInterval)
+		if (bUncappedCaptureRate || CaptureAccumulatorSeconds >= CaptureInterval)
 		{
 			// Preserve only the fractional remainder and issue at most one
 			// capture per tick. RequestReadback drops the CPU copy when all
 			// staging slots are occupied; rendering itself never waits.
-			CaptureAccumulatorSeconds = FMath::Fmod(
-				CaptureAccumulatorSeconds, CaptureInterval);
+			CaptureAccumulatorSeconds = bUncappedCaptureRate
+											? 0.0f
+											: FMath::Fmod(CaptureAccumulatorSeconds, CaptureInterval);
 
 			// Non-seg cameras re-sync their hidden components at capture time so
 			// late-starting segmentation cameras do not leak into RGB or depth.
@@ -617,12 +634,13 @@ void UMjCamera::TickComponent(float DeltaTime, ELevelTick TickType,
 			}
 
 			CaptureComponent->CaptureScene();
+			RecordCaptureRequestMetric(NowSeconds);
 			RequestReadback();
 		}
 	}
 }
 
-void UMjCamera::PollReadbackCompletion()
+void UMjCamera::PollReadbackCompletion(double NowSeconds)
 {
 	check(IsInGameThread());
 
@@ -672,9 +690,188 @@ void UMjCamera::PollReadbackCompletion()
 		PendingReadbacks.RemoveAt(Index);
 		if (!bCancelled)
 		{
+			RecordCompletedSourceFrame(NowSeconds);
 			bReadbackComplete = true;
 		}
 	}
+}
+
+void UMjCamera::RecordCaptureRequestMetric(double NowSeconds)
+{
+	RecordMetricFrame(CaptureRequestFpsCounter, NowSeconds);
+}
+
+void UMjCamera::RecordReadbackAcceptedMetric()
+{
+	RecordReadbackAcceptedMetric(FPlatformTime::Seconds());
+}
+
+void UMjCamera::RecordReadbackAcceptedMetric(double NowSeconds)
+{
+	RecordMetricFrame(ReadbackAcceptedFpsCounter, NowSeconds);
+}
+
+void UMjCamera::RecordReadbackDroppedMetric()
+{
+	RecordReadbackDroppedMetric(FPlatformTime::Seconds());
+}
+
+void UMjCamera::RecordReadbackDroppedMetric(double NowSeconds)
+{
+	RecordMetricFrame(ReadbackDroppedFpsCounter, NowSeconds);
+	++AutoReadbackDropEvents;
+}
+
+void UMjCamera::RecordMetricFrame(FCameraRateCounter& Counter, double NowSeconds)
+{
+	if (Counter.WindowStartSeconds <= 0.0)
+	{
+		Counter.WindowStartSeconds = NowSeconds;
+	}
+	Counter.LastEventSeconds = NowSeconds;
+
+	++Counter.WindowFrames;
+	const double WindowSeconds = NowSeconds - Counter.WindowStartSeconds;
+	if (WindowSeconds >= 0.5)
+	{
+		const double SafeWindowSeconds =
+			FMath::Max(WindowSeconds, static_cast<double>(KINDA_SMALL_NUMBER));
+		Counter.Rate = static_cast<float>(
+			Counter.WindowFrames / SafeWindowSeconds);
+		Counter.WindowFrames = 0;
+		Counter.WindowStartSeconds = NowSeconds;
+	}
+}
+
+void UMjCamera::RefreshMetricTimeout(FCameraRateCounter& Counter, double NowSeconds)
+{
+	if (Counter.LastEventSeconds > 0.0 && NowSeconds - Counter.LastEventSeconds > 1.0)
+	{
+		ResetMetricCounter(Counter);
+	}
+}
+
+void UMjCamera::ResetMetricCounter(FCameraRateCounter& Counter)
+{
+	Counter.WindowStartSeconds = 0.0;
+	Counter.LastEventSeconds = 0.0;
+	Counter.WindowFrames = 0;
+	Counter.Rate = 0.0f;
+}
+
+void UMjCamera::RefreshDebugMetricTimeouts(double NowSeconds)
+{
+	RefreshMetricTimeout(CaptureRequestFpsCounter, NowSeconds);
+	RefreshMetricTimeout(ReadbackAcceptedFpsCounter, NowSeconds);
+	RefreshMetricTimeout(ReadbackDroppedFpsCounter, NowSeconds);
+}
+
+void UMjCamera::ResetDebugMetricCounters()
+{
+	ResetMetricCounter(CaptureRequestFpsCounter);
+	ResetMetricCounter(ReadbackAcceptedFpsCounter);
+	ResetMetricCounter(ReadbackDroppedFpsCounter);
+}
+
+void UMjCamera::UpdateAutoReadbackSlots(double NowSeconds)
+{
+	if (!bAutoReadbackSlots || !bStreamingEnabled)
+	{
+		ResetAutoReadbackSlotTuning();
+		return;
+	}
+
+	if (AutoReadbackLastTuneSeconds <= 0.0)
+	{
+		AutoReadbackLastTuneSeconds = NowSeconds;
+		AutoReadbackDropEvents = 0;
+		return;
+	}
+
+	const double WindowSeconds = NowSeconds - AutoReadbackLastTuneSeconds;
+	if (WindowSeconds < AutoReadbackTuneIntervalSeconds)
+	{
+		return;
+	}
+
+	const int32 PendingCount = PendingReadbacks.Num();
+	const int32 BaselineCapacity = FMath::Clamp(
+		AutoReadbackBaselineCapacity,
+		MinReadbackPipelineCapacity,
+		MaxReadbackPipelineCapacity);
+	const bool bPipelineFull = PendingCount >= ReadbackPipelineCapacity;
+	const bool bHadDrops = AutoReadbackDropEvents > 0;
+
+	if ((bHadDrops || bPipelineFull)
+		&& ReadbackPipelineCapacity < MaxReadbackPipelineCapacity)
+	{
+		++ReadbackPipelineCapacity;
+		AutoReadbackStableSeconds = 0.0;
+	}
+	else if (!bHadDrops
+		&& !bPipelineFull
+		&& PendingCount <= FMath::Max(0, ReadbackPipelineCapacity - 2))
+	{
+		AutoReadbackStableSeconds += WindowSeconds;
+		if (AutoReadbackStableSeconds >= AutoReadbackShrinkStableSeconds
+			&& ReadbackPipelineCapacity > BaselineCapacity
+			&& ReadbackPipelineCapacity > PendingCount + 1)
+		{
+			--ReadbackPipelineCapacity;
+			AutoReadbackStableSeconds = 0.0;
+		}
+	}
+	else
+	{
+		AutoReadbackStableSeconds = 0.0;
+	}
+
+	AutoReadbackDropEvents = 0;
+	AutoReadbackLastTuneSeconds = NowSeconds;
+}
+
+void UMjCamera::ResetAutoReadbackSlotTuning()
+{
+	AutoReadbackLastTuneSeconds = 0.0;
+	AutoReadbackStableSeconds = 0.0;
+	AutoReadbackDropEvents = 0;
+}
+
+void UMjCamera::RecordCompletedSourceFrame(double NowSeconds)
+{
+	if (SourceFpsWindowStartSeconds <= 0.0)
+	{
+		SourceFpsWindowStartSeconds = NowSeconds;
+	}
+	LastSourceFrameSeconds = NowSeconds;
+
+	++SourceFpsWindowFrames;
+	const double WindowSeconds = NowSeconds - SourceFpsWindowStartSeconds;
+	if (WindowSeconds >= 0.5)
+	{
+		const double SafeWindowSeconds =
+			FMath::Max(WindowSeconds, static_cast<double>(KINDA_SMALL_NUMBER));
+		ActualSourceFps = static_cast<float>(
+			SourceFpsWindowFrames / SafeWindowSeconds);
+		SourceFpsWindowFrames = 0;
+		SourceFpsWindowStartSeconds = NowSeconds;
+	}
+}
+
+void UMjCamera::RefreshSourceFpsTimeout(double NowSeconds)
+{
+	if (LastSourceFrameSeconds > 0.0 && NowSeconds - LastSourceFrameSeconds > 1.0)
+	{
+		ResetSourceFpsCounter();
+	}
+}
+
+void UMjCamera::ResetSourceFpsCounter()
+{
+	SourceFpsWindowStartSeconds = 0.0;
+	LastSourceFrameSeconds = 0.0;
+	SourceFpsWindowFrames = 0;
+	ActualSourceFps = 0.0f;
 }
 
 void UMjCamera::CancelPendingReadbacks()
@@ -978,6 +1175,8 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 		}
 		bStreamingEnabled = true;
 		CaptureAccumulatorSeconds = 0.0f;
+		AutoReadbackBaselineCapacity = ReadbackPipelineCapacity;
+		ResetAutoReadbackSlotTuning();
 		RegisterWithStreamingManager();
 
 		UE_LOG(LogURLabImport, Log, TEXT("[MjCamera] '%s' streaming ENABLED."), *MjName);
@@ -987,6 +1186,9 @@ void UMjCamera::SetStreamingEnabled(bool bEnable)
 		bStreamingEnabled = false;
 		bSegPoolRefreshPending = false;
 		CaptureAccumulatorSeconds = 0.0f;
+		ResetSourceFpsCounter();
+		ResetDebugMetricCounters();
+		ResetAutoReadbackSlotTuning();
 		CancelPendingReadbacks();
 
 		// Release the seg pool first, while CaptureMode still reflects what we subscribed as.
@@ -1027,6 +1229,92 @@ void UMjCamera::SetBroadcastEnabled(bool bEnableZmq, bool bEnableShm)
 	EnsureBroadcastWorkers();
 }
 
+void UMjCamera::SetCaptureRateHz(float NewCaptureRateHz)
+{
+	CaptureRateHz = FMath::Max(NewCaptureRateHz, 0.0f);
+	if (CaptureRateHz > 0.0f)
+	{
+		CaptureAccumulatorSeconds = FMath::Min(
+			CaptureAccumulatorSeconds,
+			1.0f / CaptureRateHz);
+	}
+	else
+	{
+		CaptureAccumulatorSeconds = 0.0f;
+	}
+}
+
+void UMjCamera::SetReadbackPipelineCapacity(int32 NewCapacity)
+{
+	ReadbackPipelineCapacity = FMath::Clamp(
+		NewCapacity,
+		MinReadbackPipelineCapacity,
+		MaxReadbackPipelineCapacity);
+	AutoReadbackBaselineCapacity = ReadbackPipelineCapacity;
+	ResetAutoReadbackSlotTuning();
+}
+
+void UMjCamera::SetAutoReadbackSlotsEnabled(bool bEnable)
+{
+	bAutoReadbackSlots = bEnable;
+	if (bAutoReadbackSlots)
+	{
+		AutoReadbackBaselineCapacity = ReadbackPipelineCapacity;
+	}
+	ResetAutoReadbackSlotTuning();
+}
+
+FString UMjCamera::GetRuntimeStatusText(bool bIncludeDebugMetrics) const
+{
+	const FString CameraState = bStreamingEnabled
+								 ? TEXT("Streaming")
+								 : (bCameraEnabled ? TEXT("Starting") : TEXT("Stopped"));
+
+	TArray<FString> BroadcastModes;
+	if (IsZmqBroadcastActive())
+	{
+		BroadcastModes.Add(TEXT("ZMQ"));
+	}
+	else if (bEnableZmqBroadcast)
+	{
+		BroadcastModes.Add(TEXT("ZMQ pending"));
+	}
+
+	if (IsShmBroadcastActive())
+	{
+		BroadcastModes.Add(TEXT("SHM"));
+	}
+	else if (bEnableShmBroadcast)
+	{
+		BroadcastModes.Add(TEXT("SHM pending"));
+	}
+
+	const FString BroadcastStatus =
+		BroadcastModes.IsEmpty()
+			? FString(TEXT("none"))
+			: FString::Join(BroadcastModes, TEXT("+"));
+
+	if (!bIncludeDebugMetrics)
+	{
+		return FString::Printf(
+			TEXT("%s | Source %.1f FPS | Broadcast %s"),
+			*CameraState,
+			ActualSourceFps,
+			*BroadcastStatus);
+	}
+
+	return FString::Printf(
+		TEXT("%s | Capture %.1f FPS | Readback %.1f ok / %.1f drop | Pending %d/%d%s | Source %.1f FPS | Broadcast %s"),
+		*CameraState,
+		CaptureRequestFpsCounter.Rate,
+		ReadbackAcceptedFpsCounter.Rate,
+		ReadbackDroppedFpsCounter.Rate,
+		PendingReadbacks.Num(),
+		ReadbackPipelineCapacity,
+		bAutoReadbackSlots ? TEXT(" auto") : TEXT(""),
+		ActualSourceFps,
+		*BroadcastStatus);
+}
 void UMjCamera::SetCameraEnabled(bool bEnable)
 {
 	if (bCameraEnabled == bEnable && bStreamingEnabled == bEnable)
@@ -1045,9 +1333,14 @@ void UMjCamera::RequestReadback()
 {
 	if (CVarURLabCameraGpuReadback.GetValueOnGameThread() == 0
 		|| !bStreamingEnabled
-		|| PendingReadbacks.Num() >= ReadbackPipelineCapacity
 		|| !RenderTarget)
 	{
+		return;
+	}
+
+	if (PendingReadbacks.Num() >= ReadbackPipelineCapacity)
+	{
+		RecordReadbackDroppedMetric();
 		return;
 	}
 
@@ -1066,11 +1359,20 @@ void UMjCamera::RequestReadback()
 		return;
 	}
 
+	FTextureRHIRef SourceTexture = Resource->GetRenderTargetTexture();
+	if (!SourceTexture.IsValid())
+	{
+		// The render-target UObject can exist before its RHI texture is ready.
+		// Skip this readback; the capture scheduler will retry on the next tick.
+		return;
+	}
+
 	const bool bFloatPixels = CaptureMode == EMjCameraMode::Depth;
 	FMjTextureReadback* Readback = new FMjTextureReadback(bFloatPixels);
 	PendingReadbacks.Add(Readback);
+	RecordReadbackAcceptedMetric();
 	Readback->Start(
-		Resource->GetRenderTargetTexture(),
+		MoveTemp(SourceTexture),
 		FIntPoint(Rect.Width(), Rect.Height()));
 }
 

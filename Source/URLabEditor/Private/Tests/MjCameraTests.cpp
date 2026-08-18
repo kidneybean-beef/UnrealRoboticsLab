@@ -383,6 +383,156 @@ bool FMjCameraTransportPreservesMasterState::RunTest(const FString& Parameters)
 }
 
 // ============================================================================
+// URLab.Camera.CaptureRate_StatusAndSourceFps
+//   Runtime UI needs stable camera status accessors, live capture-rate updates,
+//   and an actual source FPS counter based on completed readbacks.
+// ============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraCaptureRateStatusAndSourceFps,
+	"URLab.Camera.CaptureRate_StatusAndSourceFps",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMjCameraCaptureRateStatusAndSourceFps::RunTest(const FString& Parameters)
+{
+	UMjCamera* Cam = NewObject<UMjCamera>(GetTransientPackage(), TEXT("RateStatusCamera"));
+
+	TestEqual(TEXT("default capture rate"), Cam->CaptureRateHz, 30.0f);
+	Cam->SetCaptureRateHz(60.0f);
+	TestEqual(TEXT("runtime capture rate update"), Cam->CaptureRateHz, 60.0f);
+	Cam->SetCaptureRateHz(0.0f);
+	TestEqual(TEXT("zero capture rate means uncapped"), Cam->CaptureRateHz, 0.0f);
+	Cam->SetCaptureRateHz(240.0f);
+	TestEqual(TEXT("runtime capture rate has no hard maximum"), Cam->CaptureRateHz, 240.0f);
+
+	TestEqual(TEXT("source fps starts at zero"), Cam->GetActualSourceFps(), 0.0f);
+	Cam->RecordCompletedSourceFrame(100.00);
+	Cam->RecordCompletedSourceFrame(100.25);
+	Cam->RecordCompletedSourceFrame(100.50);
+	TestEqual(TEXT("source fps uses completed-frame window"), Cam->GetActualSourceFps(), 6.0f);
+	Cam->RefreshSourceFpsTimeout(101.00);
+	TestEqual(TEXT("source fps remains live inside timeout"), Cam->GetActualSourceFps(), 6.0f);
+	Cam->RefreshSourceFpsTimeout(101.51);
+	TestEqual(TEXT("source fps clears after completed frames stop"), Cam->GetActualSourceFps(), 0.0f);
+
+	Cam->SetStreamingEnabled(false);
+	TestEqual(TEXT("source fps resets when streaming stops"), Cam->GetActualSourceFps(), 0.0f);
+	TestFalse(TEXT("ZMQ inactive by default"), Cam->IsZmqBroadcastActive());
+	TestFalse(TEXT("SHM inactive by default"), Cam->IsShmBroadcastActive());
+	TestEqual(TEXT("status mentions stopped camera"),
+		Cam->GetRuntimeStatusText(),
+		FString(TEXT("Stopped | Source 0.0 FPS | Broadcast none")));
+	TestEqual(TEXT("compact status stays concise"),
+		Cam->GetRuntimeStatusText(false),
+		FString(TEXT("Stopped | Source 0.0 FPS | Broadcast none")));
+
+	Cam->RecordCaptureRequestMetric(200.00);
+	Cam->RecordCaptureRequestMetric(200.25);
+	Cam->RecordCaptureRequestMetric(200.50);
+	Cam->RecordReadbackAcceptedMetric(200.00);
+	Cam->RecordReadbackAcceptedMetric(200.50);
+	Cam->RecordReadbackDroppedMetric(200.00);
+	Cam->RecordReadbackDroppedMetric(200.50);
+	TestEqual(TEXT("capture request fps metric"), Cam->GetActualCaptureRequestFps(), 6.0f);
+	TestEqual(TEXT("readback accepted fps metric"), Cam->GetActualReadbackAcceptedFps(), 4.0f);
+	TestEqual(TEXT("readback dropped fps metric"), Cam->GetActualReadbackDroppedFps(), 4.0f);
+	TestEqual(TEXT("pending readback count starts empty"), Cam->GetPendingReadbackCount(), 0);
+	TestEqual(TEXT("readback pipeline capacity is exposed"), Cam->GetReadbackPipelineCapacity(), 5);
+	Cam->SetReadbackPipelineCapacity(5);
+	TestEqual(TEXT("readback pipeline capacity updates at runtime"), Cam->GetReadbackPipelineCapacity(), 5);
+	Cam->SetReadbackPipelineCapacity(0);
+	TestEqual(TEXT("readback pipeline capacity clamps to one"), Cam->GetReadbackPipelineCapacity(), 1);
+
+	const FString DebugStatus = Cam->GetRuntimeStatusText(true);
+	TestFalse(TEXT("debug status omits tick fps"), DebugStatus.Contains(TEXT("Tick")));
+	TestTrue(TEXT("debug status includes capture request fps"), DebugStatus.Contains(TEXT("Capture 6.0 FPS")));
+	TestTrue(TEXT("debug status includes accepted readback fps"), DebugStatus.Contains(TEXT("Readback 4.0 ok")));
+	TestTrue(TEXT("debug status includes dropped readback fps"), DebugStatus.Contains(TEXT("4.0 drop")));
+	TestTrue(TEXT("debug status includes pending readbacks"), DebugStatus.Contains(TEXT("Pending 0/1")));
+
+	return true;
+}
+
+// ============================================================================
+// URLab.Camera.AutoReadbackSlots_AdjustsConservatively
+//   Per-camera auto tuning should grow slots when drops occur and only shrink
+//   after a sustained stable window.
+// ============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraAutoReadbackSlots,
+	"URLab.Camera.AutoReadbackSlots_AdjustsConservatively",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMjCameraAutoReadbackSlots::RunTest(const FString& Parameters)
+{
+	UMjCamera* Cam = NewObject<UMjCamera>(GetTransientPackage(), TEXT("AutoSlotsCamera"));
+
+	TestEqual(TEXT("default readback slots"), Cam->GetReadbackPipelineCapacity(), 5);
+	TestTrue(TEXT("auto slots enabled by default"), Cam->IsAutoReadbackSlotsEnabled());
+
+	Cam->SetReadbackPipelineCapacity(5);
+	Cam->bStreamingEnabled = true;
+	Cam->UpdateAutoReadbackSlots(1.0);
+
+	Cam->RecordReadbackDroppedMetric(2.0);
+	Cam->UpdateAutoReadbackSlots(3.1);
+	TestEqual(TEXT("drop grows slots by one"), Cam->GetReadbackPipelineCapacity(), 6);
+
+	Cam->UpdateAutoReadbackSlots(5.2);
+	TestEqual(TEXT("stable window does not shrink immediately"), Cam->GetReadbackPipelineCapacity(), 6);
+	Cam->UpdateAutoReadbackSlots(7.3);
+	Cam->UpdateAutoReadbackSlots(9.4);
+	Cam->UpdateAutoReadbackSlots(11.5);
+	Cam->UpdateAutoReadbackSlots(13.6);
+	TestEqual(TEXT("sustained stability shrinks slots by one"), Cam->GetReadbackPipelineCapacity(), 5);
+	Cam->UpdateAutoReadbackSlots(15.7);
+	Cam->UpdateAutoReadbackSlots(17.8);
+	Cam->UpdateAutoReadbackSlots(19.9);
+	Cam->UpdateAutoReadbackSlots(22.0);
+	Cam->UpdateAutoReadbackSlots(24.1);
+	TestEqual(TEXT("auto tuning preserves configured baseline"), Cam->GetReadbackPipelineCapacity(), 5);
+
+	Cam->SetAutoReadbackSlotsEnabled(false);
+	Cam->RecordReadbackDroppedMetric(14.0);
+	Cam->UpdateAutoReadbackSlots(16.1);
+	TestEqual(TEXT("manual mode ignores drop-driven tuning"), Cam->GetReadbackPipelineCapacity(), 5);
+
+	return true;
+}
+
+// ============================================================================
+// URLab.Camera.Readback_SkipsMissingRhiTexture
+//   Newly enabled cameras can have a sized render target before the RHI texture
+//   is available. RequestReadback must skip that frame instead of enqueueing a
+//   render-thread copy with a null texture.
+// ============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraReadbackSkipsMissingRhiTexture,
+	"URLab.Camera.Readback_SkipsMissingRhiTexture",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMjCameraReadbackSkipsMissingRhiTexture::RunTest(const FString& Parameters)
+{
+	FMjUESession S;
+	if (!S.Init())
+	{
+		AddError(FString::Printf(TEXT("FMjUESession::Init failed: %s"), *S.LastError));
+		return false;
+	}
+
+	UMjCamera* Cam = SpawnCameraAndStream(S, EMjCameraMode::Real);
+	if (!TestNotNull(TEXT("camera"), Cam))
+	{
+		S.Cleanup();
+		return false;
+	}
+
+	Cam->RequestReadback();
+	TestEqual(TEXT("missing RHI texture does not enqueue readback"),
+		Cam->GetPendingReadbackCount(), 0);
+
+	Cam->SetCameraEnabled(false);
+	S.Cleanup();
+	return true;
+}
+
+// ============================================================================
 // URLab.Camera.SegPool_AcquireReleaseRefcount
 //   Pool lifecycle: two cameras acquire → shared pool is built once, survives
 //   one release, is destroyed on the second release.

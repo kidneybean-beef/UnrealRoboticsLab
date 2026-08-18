@@ -138,6 +138,20 @@ protected:
 	/** Runtime camera toggle rows for the selected articulation. */
 	TMap<FString, TWeakObjectPtr<UMjCamera>> CameraToggleTargets;
 
+	/** Runtime camera capture-rate rows for the selected articulation. */
+	TMap<FString, TWeakObjectPtr<UMjCamera>> CameraCaptureRateTargets;
+
+	/** Runtime camera auto-readback-slot toggle rows for the selected articulation. */
+	TMap<FString, TWeakObjectPtr<UMjCamera>> CameraAutoReadbackSlotTargets;
+
+	/** Runtime camera readback-slot rows for the selected articulation. */
+	TMap<FString, TWeakObjectPtr<UMjCamera>> CameraReadbackSlotTargets;
+
+	/** Compact runtime status text rows for each visible camera feed. */
+	UPROPERTY()
+	TArray<UTextBlock*> CameraStatusLabels;
+	TArray<TWeakObjectPtr<UMjCamera>> CameraStatusTargets;
+
 	/** @brief The most recently captured simulation snapshot. */
 	UPROPERTY()
 	class UMjSimulationState* LastSnapshot;
@@ -172,6 +186,7 @@ protected:
 	void RefreshArticulationControls();
 	void UpdateMonitorValues();
 	void UpdateTwistDashDisplay();
+	void UpdateCameraStatusDisplays();
 
 	UFUNCTION()
 	void HandleManagerOptionChanged(float NewValue, const FString& OptionName);
@@ -229,6 +244,7 @@ private:
 	TSharedPtr<SWidget> KeyInputOverlayViewportWidget;
 
 	bool bKeyOverlayVisible = false;
+	bool bCameraDebugMetricsVisible = false;
 
 	/** @brief Dropdown for selecting keyframes on the current articulation. */
 	UPROPERTY()

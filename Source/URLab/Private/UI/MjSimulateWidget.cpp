@@ -481,6 +481,8 @@ void UMjSimulateWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTim
 		if (Feed)
 			Feed->UpdateFeed();
 	}
+
+	UpdateCameraStatusDisplays();
 }
 
 void UMjSimulateWidget::PopulateManagerSettings()
@@ -837,6 +839,11 @@ void UMjSimulateWidget::RefreshArticulationControls()
 	}
 	ActiveCameraFeeds.Empty();
 	CameraToggleTargets.Empty();
+	CameraCaptureRateTargets.Empty();
+	CameraAutoReadbackSlotTargets.Empty();
+	CameraReadbackSlotTargets.Empty();
+	CameraStatusLabels.Empty();
+	CameraStatusTargets.Empty();
 	TwistForwardSpeedRow = nullptr;
 	TwistStrafeSpeedRow = nullptr;
 	TwistTurnRateRow = nullptr;
@@ -915,7 +922,7 @@ void UMjSimulateWidget::RefreshArticulationControls()
 		}
 	};
 
-	auto AddRow = [&](UVerticalBox* List, const FString& Name, float Initial, EMjPropertyType Type, bool bIsActuator, FVector2D range = FVector2D(0.0f, 1.0f), bool bIsManagerOption = false, UObject* AssociatedObject = nullptr) {
+	auto AddRow = [&](UVerticalBox* List, const FString& Name, float Initial, EMjPropertyType Type, bool bIsActuator, FVector2D range = FVector2D(0.0f, 1.0f), bool bIsManagerOption = false, UObject* AssociatedObject = nullptr, bool bIntegerValue = false) {
 		UMjPropertyRow* Row = CreateWidget<UMjPropertyRow>(this, PropertyRowClass);
 		if (Row)
 		{
@@ -926,6 +933,7 @@ void UMjSimulateWidget::RefreshArticulationControls()
 				DisplayName = MjUtils::PrettifyName(Name, ArtName);
 			}
 
+			Row->SetIntegerValue(bIntegerValue);
 			Row->InitializeProperty(Name, Type, Initial, range, DisplayName);
 			if (bIsManagerOption)
 			{
@@ -996,6 +1004,7 @@ void UMjSimulateWidget::RefreshArticulationControls()
 		AddRow(VisualsBox, TEXT("Global Artic. group 3"), (DV && DV->bGlobalShowGroup3) ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
 		AddRow(VisualsBox, TEXT("Global Quick Collision"), (DV && DV->bGlobalQuickConvertCollision) ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
 		AddRow(VisualsBox, TEXT("Key Overlay"), bKeyOverlayVisible ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
+		AddRow(VisualsBox, TEXT("Camera Debug Metrics"), bCameraDebugMetricsVisible ? 1.0f : 0.0f, EMjPropertyType::Toggle, false, FVector2D(0, 1), true);
 
 		if (SelectedArticulation)
 		{
@@ -1258,9 +1267,10 @@ void UMjSimulateWidget::RefreshArticulationControls()
 
 			for (UMjCamera* Cam : Cameras)
 			{
+				const FString DisplayName = UMjCameraFeedEntry::GetCameraDisplayName(Cam);
 				const FString ToggleName = FString::Printf(
 					TEXT("%s Enabled"),
-					*UMjCameraFeedEntry::GetCameraDisplayName(Cam));
+					*DisplayName);
 				CameraToggleTargets.Add(ToggleName, Cam);
 				AddRow(
 					SecBox,
@@ -1272,6 +1282,50 @@ void UMjSimulateWidget::RefreshArticulationControls()
 					true,
 					Cam);
 
+				const FString CaptureRateName = FString::Printf(
+					TEXT("%s Capture Hz (0=Max)"),
+					*DisplayName);
+				CameraCaptureRateTargets.Add(CaptureRateName, Cam);
+				AddRow(
+					SecBox,
+					CaptureRateName,
+					Cam->CaptureRateHz,
+					EMjPropertyType::Slider,
+					false,
+					FVector2D(0.0f, 120.0f),
+					true,
+					Cam,
+					true);
+
+				const FString AutoReadbackSlotsName = FString::Printf(
+					TEXT("%s Auto Readback Slots"),
+					*DisplayName);
+				CameraAutoReadbackSlotTargets.Add(AutoReadbackSlotsName, Cam);
+				AddRow(
+					SecBox,
+					AutoReadbackSlotsName,
+					Cam->IsAutoReadbackSlotsEnabled() ? 1.0f : 0.0f,
+					EMjPropertyType::Toggle,
+					false,
+					FVector2D(0, 1),
+					true,
+					Cam);
+
+				const FString ReadbackSlotsName = FString::Printf(
+					TEXT("%s Readback Slots"),
+					*DisplayName);
+				CameraReadbackSlotTargets.Add(ReadbackSlotsName, Cam);
+				AddRow(
+					SecBox,
+					ReadbackSlotsName,
+					static_cast<float>(Cam->GetReadbackPipelineCapacity()),
+					EMjPropertyType::Slider,
+					false,
+					FVector2D(1.0f, 8.0f),
+					true,
+					Cam,
+					true);
+
 				UMjCameraFeedEntry* Entry = CreateWidget<UMjCameraFeedEntry>(this, CameraFeedEntryClass);
 				if (Entry)
 				{
@@ -1282,6 +1336,23 @@ void UMjSimulateWidget::RefreshArticulationControls()
 						VerticalSlot->SetPadding(FMargin(0, 5, 0, 5));
 					}
 					ActiveCameraFeeds.Add(Entry);
+				}
+
+				UTextBlock* StatusLabel = NewObject<UTextBlock>(this);
+				if (StatusLabel)
+				{
+					FSlateFontInfo StatusFont = StatusLabel->GetFont();
+					StatusFont.Size = 10;
+					StatusLabel->SetFont(StatusFont);
+					StatusLabel->SetColorAndOpacity(FSlateColor(FLinearColor(0.68f, 0.74f, 0.78f, 1.0f)));
+					StatusLabel->SetText(FText::FromString(Cam->GetRuntimeStatusText()));
+					if (UVerticalBoxSlot* StatusSlot = SecBox->AddChildToVerticalBox(StatusLabel))
+					{
+						StatusSlot->SetPadding(FMargin(4, 0, 0, 8));
+						StatusSlot->SetHorizontalAlignment(HAlign_Fill);
+					}
+					CameraStatusLabels.Add(StatusLabel);
+					CameraStatusTargets.Add(Cam);
 				}
 			}
 		}
@@ -1398,6 +1469,22 @@ void UMjSimulateWidget::UpdateMonitorValues()
 	}
 }
 
+void UMjSimulateWidget::UpdateCameraStatusDisplays()
+{
+	const int32 Count = FMath::Min(CameraStatusLabels.Num(), CameraStatusTargets.Num());
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		UTextBlock* Label = CameraStatusLabels[Index];
+		UMjCamera* Camera = CameraStatusTargets[Index].Get();
+		if (!Label || !Camera)
+		{
+			continue;
+		}
+
+		Label->SetText(FText::FromString(Camera->GetRuntimeStatusText(bCameraDebugMetricsVisible)));
+	}
+}
+
 void UMjSimulateWidget::HandleManagerOptionChanged(float NewValue, const FString& OptionName)
 {
 	if (!ManagerRef)
@@ -1412,6 +1499,27 @@ void UMjSimulateWidget::HandleManagerOptionChanged(float NewValue, const FString
 		if (UMjCamera* Camera = CameraTarget->Get())
 		{
 			Camera->SetCameraEnabled(NewValue > 0.5f);
+		}
+	}
+	else if (TWeakObjectPtr<UMjCamera>* CaptureRateCameraTarget = CameraCaptureRateTargets.Find(OptionName))
+	{
+		if (UMjCamera* Camera = CaptureRateCameraTarget->Get())
+		{
+			Camera->SetCaptureRateHz(NewValue);
+		}
+	}
+	else if (TWeakObjectPtr<UMjCamera>* AutoReadbackSlotCameraTarget = CameraAutoReadbackSlotTargets.Find(OptionName))
+	{
+		if (UMjCamera* Camera = AutoReadbackSlotCameraTarget->Get())
+		{
+			Camera->SetAutoReadbackSlotsEnabled(NewValue > 0.5f);
+		}
+	}
+	else if (TWeakObjectPtr<UMjCamera>* ReadbackSlotCameraTarget = CameraReadbackSlotTargets.Find(OptionName))
+	{
+		if (UMjCamera* Camera = ReadbackSlotCameraTarget->Get())
+		{
+			Camera->SetReadbackPipelineCapacity(FMath::RoundToInt(NewValue));
 		}
 	}
 	else if (OptionName == TEXT("Timestep"))
@@ -1439,6 +1547,11 @@ void UMjSimulateWidget::HandleManagerOptionChanged(float NewValue, const FString
 	{
 		if (DV)
 			DV->bShowDebug = (NewValue > 0.5f);
+	}
+	else if (OptionName == TEXT("Camera Debug Metrics"))
+	{
+		bCameraDebugMetricsVisible = (NewValue > 0.5f);
+		UpdateCameraStatusDisplays();
 	}
 	else if (OptionName == TEXT("Internal Control"))
 	{

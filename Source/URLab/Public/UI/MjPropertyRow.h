@@ -69,6 +69,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
 	void SetSliderRange(FVector2D Range);
 
+	/** @brief Forces slider values and display text to whole numbers. */
+	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
+	void SetIntegerValue(bool bInIntegerValue);
+
 	/** @brief Updates the displayed value without triggering events. */
 	UFUNCTION(BlueprintCallable, Category = "MuJoCo|UI")
 	void SetValue(float NewValue);
@@ -132,8 +136,12 @@ protected:
 	bool bIsControllable = false;
 
 	bool bSuppressValueChanged = false;
+	bool bIntegerValue = false;
 
 	TWeakObjectPtr<UObject> AssociatedObject;
+
+	float QuantizeValue(float Value) const;
+	FString FormatValue(float Value) const;
 
 	UFUNCTION()
 	void HandleSliderChanged(float Value);

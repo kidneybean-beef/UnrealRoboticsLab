@@ -223,10 +223,21 @@ public:
 	float StreamingBoost = 1.0f;
 
 	/** @brief Maximum scene capture and GPU readback rate while streaming.
-	 *  The actual rate may be lower when the game or GPU cannot keep up. */
+	 *  Set to 0 to capture every game tick. The actual rate may be lower
+	 *  when the game or GPU cannot keep up. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming",
-		meta = (ClampMin = "1.0", UIMin = "1.0", UIMax = "120.0"))
+		meta = (ClampMin = "0.0", UIMin = "0.0", UIMax = "120.0"))
 	float CaptureRateHz = 30.0f;
+
+	/** @brief Number of overlapping GPU readback slots.
+	 *  Increase when captures are requested faster than GPU readbacks complete. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming",
+		meta = (ClampMin = "1", UIMin = "1", UIMax = "8"))
+	int32 ReadbackPipelineCapacity = 5;
+
+	/** @brief Conservatively adjusts readback slots per camera based on drops and pending queue depth. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming")
+	bool bAutoReadbackSlots = true;
 
 	/** Whether this camera starts capturing when simulation begins. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MuJoCo|Camera|Streaming")
@@ -275,6 +286,57 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
 	bool IsCameraEnabled() const { return bCameraEnabled; }
+
+	/** Runtime update for the camera capture/readback rate limit. */
+	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Camera")
+	void SetCaptureRateHz(float NewCaptureRateHz);
+
+	/** Runtime update for the number of overlapping GPU readback slots. */
+	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Camera")
+	void SetReadbackPipelineCapacity(int32 NewCapacity);
+
+	/** Runtime switch for conservative per-camera readback slot tuning. */
+	UFUNCTION(BlueprintCallable, Category = "MuJoCo|Camera")
+	void SetAutoReadbackSlotsEnabled(bool bEnable);
+
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	bool IsAutoReadbackSlotsEnabled() const { return bAutoReadbackSlots; }
+
+	/** Completed GPU readback rate. This is the source FPS available to ZMQ/SHM/web clients. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	float GetActualSourceFps() const { return ActualSourceFps; }
+
+	/** Rate at which this camera asks SceneCapture to render. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	float GetActualCaptureRequestFps() const { return CaptureRequestFpsCounter.Rate; }
+
+	/** Rate at which GPU readback requests are accepted into the staging pipeline. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	float GetActualReadbackAcceptedFps() const { return ReadbackAcceptedFpsCounter.Rate; }
+
+	/** Rate at which GPU readback requests are skipped because the staging pipeline is full. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	float GetActualReadbackDroppedFps() const { return ReadbackDroppedFpsCounter.Rate; }
+
+	/** Number of currently pending GPU readbacks. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	int32 GetPendingReadbackCount() const { return PendingReadbacks.Num(); }
+
+	/** Maximum number of concurrent GPU readbacks allowed for this camera. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	int32 GetReadbackPipelineCapacity() const { return ReadbackPipelineCapacity; }
+
+	/** Whether a ZMQ publisher worker is currently bound for this camera. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	bool IsZmqBroadcastActive() const { return bEnableZmqBroadcast && ZmqWorker != nullptr; }
+
+	/** Whether a shared-memory writer is currently open for this camera. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	bool IsShmBroadcastActive() const { return bEnableShmBroadcast && ShmWriter != nullptr; }
+
+	/** Human-readable runtime status used by the simulate panel. */
+	UFUNCTION(BlueprintPure, Category = "MuJoCo|Camera")
+	FString GetRuntimeStatusText(bool bIncludeDebugMetrics = false) const;
 
 	/** @brief Configures network publisher transports without changing the
 	 *  camera master switch. */
@@ -347,11 +409,36 @@ protected:
 
 private:
 	friend class FMjCameraSegRecoversFromEarlyEmptyPool;
+	friend class FMjCameraCaptureRateStatusAndSourceFps;
+	friend class FMjCameraAutoReadbackSlots;
+
+	struct FCameraRateCounter
+	{
+		double WindowStartSeconds = 0.0;
+		double LastEventSeconds = 0.0;
+		int32 WindowFrames = 0;
+		float Rate = 0.0f;
+	};
 
 	// ---- Internal helpers ----
 	void SetupRenderTarget();
 	void RegisterWithStreamingManager();
-	void PollReadbackCompletion();
+	void PollReadbackCompletion(double NowSeconds);
+	void RecordCaptureRequestMetric(double NowSeconds);
+	void RecordReadbackAcceptedMetric();
+	void RecordReadbackAcceptedMetric(double NowSeconds);
+	void RecordReadbackDroppedMetric();
+	void RecordReadbackDroppedMetric(double NowSeconds);
+	void RecordMetricFrame(FCameraRateCounter& Counter, double NowSeconds);
+	void RefreshMetricTimeout(FCameraRateCounter& Counter, double NowSeconds);
+	void ResetMetricCounter(FCameraRateCounter& Counter);
+	void RefreshDebugMetricTimeouts(double NowSeconds);
+	void ResetDebugMetricCounters();
+	void UpdateAutoReadbackSlots(double NowSeconds);
+	void ResetAutoReadbackSlotTuning();
+	void RecordCompletedSourceFrame(double NowSeconds);
+	void RefreshSourceFpsTimeout(double NowSeconds);
+	void ResetSourceFpsCounter();
 	void CancelPendingReadbacks();
 	void DrainPendingReadbacks();
 	void EnsureBroadcastWorkers();
@@ -372,7 +459,6 @@ private:
 	TArray<float> LatestFloatPixels;
 	uint64 FloatFrameSequence = 0;
 	bool bReadbackComplete = false;
-	static constexpr int32 ReadbackPipelineCapacity = 3;
 	TArray<FMjTextureReadback*> PendingReadbacks;
 
 	// ---- Streaming state ----
@@ -380,6 +466,17 @@ private:
 	bool bCameraEnabled = false;
 	bool bSegPoolRefreshPending = false;
 	float CaptureAccumulatorSeconds = 0.0f;
+	FCameraRateCounter CaptureRequestFpsCounter;
+	FCameraRateCounter ReadbackAcceptedFpsCounter;
+	FCameraRateCounter ReadbackDroppedFpsCounter;
+	double AutoReadbackLastTuneSeconds = 0.0;
+	double AutoReadbackStableSeconds = 0.0;
+	int32 AutoReadbackDropEvents = 0;
+	int32 AutoReadbackBaselineCapacity = 5;
+	double SourceFpsWindowStartSeconds = 0.0;
+	double LastSourceFrameSeconds = 0.0;
+	int32 SourceFpsWindowFrames = 0;
+	float ActualSourceFps = 0.0f;
 
 	// ---- ZMQ Worker ----
 	FCameraZmqWorker* ZmqWorker = nullptr;
