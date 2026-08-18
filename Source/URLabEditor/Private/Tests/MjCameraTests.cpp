@@ -142,6 +142,27 @@ bool FMjCameraFeedRebindsAfterRestart::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjCameraZmqWorkerRefreshesLateResolution,
+	"URLab.Camera.ZmqWorker_RefreshesLateResolution",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMjCameraZmqWorkerRefreshesLateResolution::RunTest(const FString& Parameters)
+{
+	FCameraZmqWorker Worker(
+		TEXT("tcp://127.0.0.1:5999"), TEXT("test/camera"), FIntPoint::ZeroValue);
+	TestEqual(TEXT("worker starts with deferred dimensions"),
+		Worker.GetFrameResolution(), FIntPoint::ZeroValue);
+
+	Worker.SetFrameResolution(FIntPoint(640, 480));
+	TestEqual(TEXT("late render-target dimensions update the worker"),
+		Worker.GetFrameResolution(), FIntPoint(640, 480));
+
+	Worker.SetFrameResolution(FIntPoint::ZeroValue);
+	TestEqual(TEXT("invalid deferred dimensions do not erase the active size"),
+		Worker.GetFrameResolution(), FIntPoint(640, 480));
+	return true;
+}
+
 // ============================================================================
 // URLab.Camera.RealMode_UsesIndependentCapturePath
 //   Real cameras use URLab's immediate SceneCapture path. Main-view-family

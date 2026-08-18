@@ -36,12 +36,14 @@
 
 class FMjTextureReadback;
 class FMjCameraSegRecoversFromEarlyEmptyPool;
+class FMjCameraCaptureRateStatusAndSourceFps;
+class FMjCameraAutoReadbackSlots;
 
 /**
  * @class FCameraZmqWorker
  * @brief Background thread for publishing high-bandwidth camera frames via ZeroMQ.
  */
-class FCameraZmqWorker : public FRunnable
+class URLAB_API FCameraZmqWorker : public FRunnable
 {
 public:
 	FCameraZmqWorker(const FString& InEndpoint, const FString& InTopic, FIntPoint InRes);
@@ -55,6 +57,9 @@ public:
 	void PushFrame(const TArray<FColor>& FrameData);
 	void PushFrame(const TArray<float>& FrameData);
 	FString GetBoundEndpoint() const { return BoundEndpoint; }
+	/** Updates the expected pixel dimensions after a late camera enable creates its RT. */
+	void SetFrameResolution(FIntPoint InResolution);
+	FIntPoint GetFrameResolution() const;
 
 	/** Process-wide pause gate. Workers drain without sending while set,
 	 *  to bound RT memory in Direct/Puppet mode. */
@@ -64,7 +69,8 @@ private:
 	FString RequestedEndpoint;
 	FString BoundEndpoint;
 	FString Topic;
-	FIntPoint resolution;
+	std::atomic<int32> FrameWidth{0};
+	std::atomic<int32> FrameHeight{0};
 
 	void* ZmqContext = nullptr;
 	void* ZmqPublisher = nullptr;
@@ -344,6 +350,12 @@ public:
 
 	/** @brief Returns true once capture resources are active. */
 	bool IsStreamingActive() const { return bStreamingEnabled; }
+
+	/**
+	 * @brief Returns the live render-target dimensions when available, then the
+	 *        active ZMQ payload dimensions, then the authored MJCF resolution.
+	 */
+	FIntPoint GetRuntimeResolution() const;
 
 	/**
 	 * @brief Enqueues a non-blocking asynchronous GPU→CPU pixel readback.

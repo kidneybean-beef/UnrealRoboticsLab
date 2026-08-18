@@ -128,6 +128,52 @@ FString ActuatorTypeToString(EMjActuatorType T)
 	return TEXT("motor");
 }
 
+FString CameraModeToString(EMjCameraMode Mode)
+{
+	switch (Mode)
+	{
+		case EMjCameraMode::Real:
+			return TEXT("real");
+		case EMjCameraMode::Depth:
+			return TEXT("depth");
+		case EMjCameraMode::SemanticSegmentation:
+			return TEXT("semantic");
+		case EMjCameraMode::InstanceSegmentation:
+			return TEXT("instance");
+	}
+	return TEXT("real");
+}
+
+FString CameraPayloadEncoding(EMjCameraMode Mode)
+{
+	switch (Mode)
+	{
+		case EMjCameraMode::Real:
+			return TEXT("bgra8_srgb");
+		case EMjCameraMode::Depth:
+			return TEXT("float32_cm");
+		case EMjCameraMode::SemanticSegmentation:
+		case EMjCameraMode::InstanceSegmentation:
+			return TEXT("bgra8");
+	}
+	return TEXT("bgra8_srgb");
+}
+
+FString CameraRosEncoding(EMjCameraMode Mode)
+{
+	switch (Mode)
+	{
+		case EMjCameraMode::Real:
+			return TEXT("rgb8");
+		case EMjCameraMode::Depth:
+			return TEXT("32FC1");
+		case EMjCameraMode::SemanticSegmentation:
+		case EMjCameraMode::InstanceSegmentation:
+			return TEXT("bgra8");
+	}
+	return TEXT("rgb8");
+}
+
 /** Resolve a save / load path. Bare filename -> <Project>/Saved/URLab/Replays/.
  *  Must match AMjReplayManager::SaveRecordingToFile so the
  *  recording_save_ok absolute_path actually resolves on the bridge. */
@@ -212,6 +258,11 @@ void FURLabRpcDispatcher::RegisterDispatcherOps()
 		[this](auto& R) { return HandleSetSimSpeed(R); },
 		/*Reply=*/{TEXT("op:string"), TEXT("percent:float")},
 		/*Required=*/{TEXT("percent")});
+	Reg(TEXT("describe_runtime"), EOpCategory::ManagerRequired, TEXT("runtime"),
+		[this](auto& R) { return HandleDescribeRuntime(R); },
+		{TEXT("op:string"), TEXT("urlab_version:string"),
+			TEXT("mujoco_version:string"), TEXT("mujoco_version_int:int"),
+			TEXT("manager_present:bool"), TEXT("articulations:array")});
 	Reg(TEXT("get_camera_enabled"), EOpCategory::ManagerRequired, TEXT("runtime"),
 		[this](auto& R) { return HandleCameraEnabled(R, false); },
 		/*Reply=*/{TEXT("op:string"), TEXT("articulation:string"),
@@ -442,11 +493,23 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::DispatchInternal(const TSharedPtr<F
 		return MakeError(TEXT("missing_op"), TEXT("Request missing 'op' field"));
 	}
 
-	// hello / meta are pre-session bootstrap endpoints.
+	// hello / meta are pre-session bootstrap endpoints. describe_runtime is
+	// deliberately sessionless too: camera-only readers must never replace the
+	// control client's active hello session merely to find PUB endpoints.
 	if (Op.Equals(TEXT("hello")))
 		return HandleHello(Req);
 	if (Op.Equals(TEXT("meta")))
 		return HandleMeta(Req);
+	if (Op.Equals(TEXT("describe_runtime")))
+	{
+		AAMjManager* Mgr = OwnerMgr.Get();
+		if (!Mgr || !Mgr->PhysicsEngine)
+		{
+			return MakeError(TEXT("no_active_manager"),
+				TEXT("op 'describe_runtime' requires an active AAMjManager (PIE not running?)"));
+		}
+		return HandleDescribeRuntime(Req);
+	}
 
 	{
 		FScopeLock Lock(&DispatchMutex);
@@ -649,14 +712,20 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleHello(const TSharedPtr<FJsonO
 	return BuildHandshakePayload(Mgr, NewSessionId, URLabVersion, bIncludeAssets);
 }
 
-TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildHandshakePayload(AAMjManager* Manager,
-	const FString& SessionId,
-	const FString& URLabVer,
-	bool bIncludeAssets)
+TSharedPtr<FJsonObject> FURLabRpcDispatcher::HandleDescribeRuntime(
+	const TSharedPtr<FJsonObject>& /*Req*/)
+{
+	// DispatchInternal has already checked that PIE has an active manager.
+	// Keep this handler side-effect free: it is intentionally safe to call
+	// alongside an established hello/step controller session.
+	return BuildRuntimeDescriptionPayload(OwnerMgr.Get(), URLabVersion);
+}
+
+TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildRuntimeDescriptionPayload(
+	AAMjManager* Manager, const FString& URLabVer)
 {
 	TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
-	Reply->SetStringField(TEXT("op"), TEXT("hello_ok"));
-	Reply->SetStringField(TEXT("session_id"), SessionId);
+	Reply->SetStringField(TEXT("op"), TEXT("describe_runtime_ok"));
 	Reply->SetStringField(TEXT("urlab_version"), URLabVer);
 	Reply->SetNumberField(TEXT("mujoco_version_int"), mj_version());
 	Reply->SetStringField(TEXT("mujoco_version"), UTF8_TO_TCHAR(mj_versionString()));
@@ -664,14 +733,144 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildHandshakePayload(AAMjManager* 
 	const bool bManagerPresent = (Manager && Manager->PhysicsEngine);
 	Reply->SetBoolField(TEXT("manager_present"), bManagerPresent);
 
+	TArray<TSharedPtr<FJsonValue>> ArtsArray;
+	if (!bManagerPresent)
+	{
+		Reply->SetArrayField(TEXT("articulations"), ArtsArray);
+		return Reply;
+	}
+
+	for (AMjArticulation* Art : Manager->GetAllArticulations())
+	{
+		if (!Art)
+			continue;
+
+		TSharedPtr<FJsonObject> ArtObj = MakeShared<FJsonObject>();
+		ArtObj->SetStringField(TEXT("prefix"), Art->GetName());
+		ArtObj->SetStringField(TEXT("actor_id"), Art->ActorId);
+
+		UMjArticulationController* Ctrl = Art->FindComponentByClass<UMjArticulationController>();
+		ArtObj->SetStringField(TEXT("default_control_mode"),
+			Ctrl ? TEXT("ue_controller") : TEXT("raw"));
+		if (Ctrl)
+		{
+			TSharedPtr<FJsonObject> CtrlObj = MakeShared<FJsonObject>();
+			CtrlObj->SetStringField(TEXT("kind"), Ctrl->GetKindName());
+
+			TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
+			Ctrl->GetCurrentConfig(Params);
+			if (Params.IsValid())
+				CtrlObj->SetObjectField(TEXT("params"), Params);
+
+			TSharedPtr<FJsonObject> Schema = MakeShared<FJsonObject>();
+			Ctrl->GetConfigSchema(Schema);
+			if (Schema.IsValid())
+				CtrlObj->SetObjectField(TEXT("schema"), Schema);
+
+			ArtObj->SetObjectField(TEXT("controller"), CtrlObj);
+		}
+
+		TSharedPtr<FJsonObject> ActTypes = MakeShared<FJsonObject>();
+		for (UMjActuator* Act : Art->GetActuators())
+		{
+			if (!Act)
+				continue;
+			FString Local = Act->GetMjName();
+			const FString Prefix = Art->GetName() + TEXT("_");
+			if (Local.StartsWith(Prefix))
+				Local = Local.Mid(Prefix.Len());
+			ActTypes->SetStringField(Local, ActuatorTypeToString(Act->Type));
+		}
+		ArtObj->SetObjectField(TEXT("actuator_types"), ActTypes);
+
+		{
+			const FString ArtPrefix = Art->GetName() + TEXT("_");
+			auto MakeMap = [&ArtPrefix](auto& Components) {
+				TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
+				for (auto* C : Components)
+				{
+					if (!C || C->bIsDefault || C->OriginalMjName.IsEmpty())
+						continue;
+					FString Live = C->GetMjName();
+					if (Live.StartsWith(ArtPrefix))
+						Live = Live.Mid(ArtPrefix.Len());
+					if (!Live.IsEmpty() && Live != C->OriginalMjName)
+						Obj->SetStringField(Live, C->OriginalMjName);
+				}
+				return Obj;
+			};
+
+			TSharedPtr<FJsonObject> OriginalNames = MakeShared<FJsonObject>();
+			TArray<UMjActuator*> ActComps = Art->GetActuators();
+			OriginalNames->SetObjectField(TEXT("actuators"), MakeMap(ActComps));
+			TArray<UMjJoint*> JointComps = Art->GetJoints();
+			OriginalNames->SetObjectField(TEXT("joints"), MakeMap(JointComps));
+			TArray<UMjSensor*> SensorComps;
+			Art->GetComponents<UMjSensor>(SensorComps);
+			OriginalNames->SetObjectField(TEXT("sensors"), MakeMap(SensorComps));
+			TArray<UMjBody*> BodyComps;
+			Art->GetComponents<UMjBody>(BodyComps);
+			OriginalNames->SetObjectField(TEXT("bodies"), MakeMap(BodyComps));
+			ArtObj->SetObjectField(TEXT("original_names"), OriginalNames);
+		}
+
+		TSharedPtr<FJsonObject> CamMap = MakeShared<FJsonObject>();
+		TArray<UMjCamera*> Cameras;
+		Art->GetComponents<UMjCamera>(Cameras);
+		for (UMjCamera* Cam : Cameras)
+		{
+			if (!Cam || Cam->bIsDefault)
+				continue;
+
+			TSharedPtr<FJsonObject> CamObj = MakeShared<FJsonObject>();
+			CamObj->SetStringField(TEXT("mode"), CameraModeToString(Cam->CaptureMode));
+			const FIntPoint RuntimeResolution = Cam->GetRuntimeResolution();
+			TArray<TSharedPtr<FJsonValue>> Res;
+			Res.Add(MakeShared<FJsonValueNumber>(RuntimeResolution.X));
+			Res.Add(MakeShared<FJsonValueNumber>(RuntimeResolution.Y));
+			CamObj->SetArrayField(TEXT("resolution"), Res);
+			CamObj->SetNumberField(TEXT("fovy"), Cam->fovy);
+			CamObj->SetNumberField(TEXT("depth_near_cm"), Cam->DepthNearCm);
+			CamObj->SetNumberField(TEXT("depth_far_cm"), Cam->DepthFarCm);
+			CamObj->SetBoolField(TEXT("enabled"), Cam->IsCameraEnabled());
+			CamObj->SetBoolField(TEXT("streaming"), Cam->IsStreamingActive());
+			CamObj->SetBoolField(TEXT("zmq_broadcast_enabled"), Cam->bEnableZmqBroadcast);
+			CamObj->SetBoolField(TEXT("zmq_broadcast_active"), Cam->IsZmqBroadcastActive());
+			CamObj->SetStringField(TEXT("payload_encoding"), CameraPayloadEncoding(Cam->CaptureMode));
+			CamObj->SetStringField(TEXT("ros_encoding"), CameraRosEncoding(Cam->CaptureMode));
+
+			FString Endpoint = Cam->GetActualZmqEndpoint();
+			Endpoint.ReplaceInline(TEXT("*"), TEXT("127.0.0.1"));
+			CamObj->SetStringField(TEXT("zmq_endpoint"), Endpoint);
+			CamObj->SetStringField(TEXT("zmq_topic"),
+				FString::Printf(TEXT("%s/camera/%s"), *Art->GetName(), *Cam->GetName()));
+			CamMap->SetObjectField(Cam->GetName(), CamObj);
+		}
+		ArtObj->SetObjectField(TEXT("camera_topics"), CamMap);
+		ArtsArray.Add(MakeShared<FJsonValueObject>(ArtObj));
+	}
+
+	Reply->SetArrayField(TEXT("articulations"), ArtsArray);
+	return Reply;
+}
+
+TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildHandshakePayload(AAMjManager* Manager,
+	const FString& SessionId,
+	const FString& URLabVer,
+	bool bIncludeAssets)
+{
+	TSharedPtr<FJsonObject> Reply = BuildRuntimeDescriptionPayload(Manager, URLabVer);
+	Reply->SetStringField(TEXT("op"), TEXT("hello_ok"));
+	Reply->SetStringField(TEXT("session_id"), SessionId);
+
+	const bool bManagerPresent = (Manager && Manager->PhysicsEngine);
+
 	if (!bManagerPresent)
 	{
 		// Editor-time / pre-PIE handshake. Only editor-only ops can run
 		// until PIE starts and a manager registers. Bridge sees the empty
 		// articulations array + manager_present=false and skips
 		// auto-promote / streaming SUB startup.
-		Reply->SetArrayField(TEXT("articulations"),
-			TArray<TSharedPtr<FJsonValue>>());
 		return Reply;
 	}
 
@@ -801,150 +1000,6 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildHandshakePayload(AAMjManager* 
 			TEXT("BuildHandshake: shipped %d assets (%lld bytes) + mjcf_compiled (%d chars)"),
 			VfsAssets->Values.Num(), TotalBytes, XmlContent.Len());
 	}
-
-	// Articulations block.
-	TArray<TSharedPtr<FJsonValue>> ArtsArray;
-	for (AMjArticulation* Art : Manager->GetAllArticulations())
-	{
-		if (!Art)
-			continue;
-
-		TSharedPtr<FJsonObject> ArtObj = MakeShared<FJsonObject>();
-		ArtObj->SetStringField(TEXT("prefix"), Art->GetName());
-		ArtObj->SetStringField(TEXT("actor_id"), Art->ActorId);
-
-		// Default control mode follows whether a controller is attached.
-		UMjArticulationController* Ctrl = Art->FindComponentByClass<UMjArticulationController>();
-		ArtObj->SetStringField(TEXT("default_control_mode"),
-			Ctrl ? TEXT("ue_controller") : TEXT("raw"));
-
-		// Controller block — only when attached. Asks the controller for its
-		// own kind, current params, and schema. ApplyConfig is not called here.
-		if (Ctrl)
-		{
-			TSharedPtr<FJsonObject> CtrlObj = MakeShared<FJsonObject>();
-			CtrlObj->SetStringField(TEXT("kind"), Ctrl->GetKindName());
-
-			TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
-			Ctrl->GetCurrentConfig(Params);
-			if (Params.IsValid())
-				CtrlObj->SetObjectField(TEXT("params"), Params);
-
-			TSharedPtr<FJsonObject> Schema = MakeShared<FJsonObject>();
-			Ctrl->GetConfigSchema(Schema);
-			if (Schema.IsValid())
-				CtrlObj->SetObjectField(TEXT("schema"), Schema);
-
-			ArtObj->SetObjectField(TEXT("controller"), CtrlObj);
-		}
-
-		// Per-actuator authored kind. The MJB doesn't carry the original
-		// <position> / <velocity> shortcut — they all compile to <general>.
-		TSharedPtr<FJsonObject> ActTypes = MakeShared<FJsonObject>();
-		for (UMjActuator* Act : Art->GetActuators())
-		{
-			if (!Act)
-				continue;
-			FString Local = Act->GetMjName();
-			FString Prefix = Art->GetName() + TEXT("_");
-			if (Local.StartsWith(Prefix))
-				Local = Local.Mid(Prefix.Len());
-			ActTypes->SetStringField(Local, ActuatorTypeToString(Act->Type));
-		}
-		ArtObj->SetObjectField(TEXT("actuator_types"), ActTypes);
-
-		// Per-category map { live_short_name: original_xml_name } for
-		// components whose live name was renamed by SCS / spec-time
-		// dedup. The bridge resolves mjlab patterns against original
-		// names. Identity entries + default-class templates are skipped.
-		{
-			const FString ArtPrefix = Art->GetName() + TEXT("_");
-			auto MakeMap = [&ArtPrefix](auto& Components) {
-				TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-				for (auto* C : Components)
-				{
-					if (!C || C->bIsDefault)
-						continue;
-					if (C->OriginalMjName.IsEmpty())
-						continue;
-					FString Live = C->GetMjName();
-					if (Live.StartsWith(ArtPrefix))
-						Live = Live.Mid(ArtPrefix.Len());
-					if (Live.IsEmpty() || Live == C->OriginalMjName)
-						continue;
-					Obj->SetStringField(Live, C->OriginalMjName);
-				}
-				return Obj;
-			};
-
-			TSharedPtr<FJsonObject> OriginalNames = MakeShared<FJsonObject>();
-
-			TArray<UMjActuator*> ActComps = Art->GetActuators();
-			OriginalNames->SetObjectField(TEXT("actuators"), MakeMap(ActComps));
-
-			TArray<UMjJoint*> JointComps = Art->GetJoints();
-			OriginalNames->SetObjectField(TEXT("joints"), MakeMap(JointComps));
-
-			TArray<UMjSensor*> SensorComps;
-			Art->GetComponents<UMjSensor>(SensorComps);
-			OriginalNames->SetObjectField(TEXT("sensors"), MakeMap(SensorComps));
-
-			TArray<UMjBody*> BodyComps;
-			Art->GetComponents<UMjBody>(BodyComps);
-			OriginalNames->SetObjectField(TEXT("bodies"), MakeMap(BodyComps));
-
-			ArtObj->SetObjectField(TEXT("original_names"), OriginalNames);
-		}
-
-		// Camera metadata (mode, resolution, fovy, zmq endpoint/topic).
-		TSharedPtr<FJsonObject> CamMap = MakeShared<FJsonObject>();
-		TArray<UMjCamera*> Cameras;
-		Art->GetComponents<UMjCamera>(Cameras);
-		for (UMjCamera* Cam : Cameras)
-		{
-			if (!Cam || Cam->bIsDefault)
-				continue;
-			TSharedPtr<FJsonObject> CamObj = MakeShared<FJsonObject>();
-
-			FString ModeStr = TEXT("real");
-			switch (Cam->CaptureMode)
-			{
-				case EMjCameraMode::Real:
-					ModeStr = TEXT("real");
-					break;
-				case EMjCameraMode::Depth:
-					ModeStr = TEXT("depth");
-					break;
-				case EMjCameraMode::SemanticSegmentation:
-					ModeStr = TEXT("semantic");
-					break;
-				case EMjCameraMode::InstanceSegmentation:
-					ModeStr = TEXT("instance");
-					break;
-			}
-			CamObj->SetStringField(TEXT("mode"), ModeStr);
-
-			TArray<TSharedPtr<FJsonValue>> Res;
-			Res.Add(MakeShared<FJsonValueNumber>(Cam->resolution.Num() > 0 ? Cam->resolution[0] : 0));
-			Res.Add(MakeShared<FJsonValueNumber>(Cam->resolution.Num() > 1 ? Cam->resolution[1] : 0));
-				CamObj->SetArrayField(TEXT("resolution"), Res);
-				CamObj->SetNumberField(TEXT("fovy"), Cam->fovy);
-				CamObj->SetNumberField(TEXT("depth_near_cm"), Cam->DepthNearCm);
-				CamObj->SetNumberField(TEXT("depth_far_cm"), Cam->DepthFarCm);
-				CamObj->SetBoolField(TEXT("enabled"), Cam->IsCameraEnabled());
-
-			FString Endpoint = Cam->GetActualZmqEndpoint();
-			Endpoint.ReplaceInline(TEXT("*"), TEXT("127.0.0.1"));
-			CamObj->SetStringField(TEXT("zmq_endpoint"), Endpoint);
-			CamObj->SetStringField(TEXT("zmq_topic"),
-				FString::Printf(TEXT("%s/camera/%s"), *Art->GetName(), *Cam->GetName()));
-			CamMap->SetObjectField(Cam->GetName(), CamObj);
-		}
-		ArtObj->SetObjectField(TEXT("camera_topics"), CamMap);
-
-		ArtsArray.Add(MakeShared<FJsonValueObject>(ArtObj));
-	}
-	Reply->SetArrayField(TEXT("articulations"), ArtsArray);
 
 	// Non-articulation entities. Anything dynamic in the world that isn't
 	// an articulation (props, free-jointed scene objects) is keyed by
@@ -1682,8 +1737,9 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildCamerasBlock(AAMjManager* Mana
 		}
 
 		TSharedPtr<FJsonObject> CamObj = MakeShared<FJsonObject>();
-		CamObj->SetNumberField(TEXT("width"), Cam->resolution.Num() > 0 ? Cam->resolution[0] : 0);
-		CamObj->SetNumberField(TEXT("height"), Cam->resolution.Num() > 1 ? Cam->resolution[1] : 0);
+		const FIntPoint RuntimeResolution = Cam->GetRuntimeResolution();
+		CamObj->SetNumberField(TEXT("width"), RuntimeResolution.X);
+		CamObj->SetNumberField(TEXT("height"), RuntimeResolution.Y);
 
 		if (Cam->CaptureMode == EMjCameraMode::Depth)
 		{
@@ -1700,9 +1756,14 @@ TSharedPtr<FJsonObject> FURLabRpcDispatcher::BuildCamerasBlock(AAMjManager* Mana
 			TArray<FColor> Pixels = Cam->ConsumePixels();
 			if (Pixels.Num() == 0)
 				continue;
-			// Real / SemSeg / InstanceSeg all ship 4-byte BGRA. Bridge
-			// discriminates the seg modes by the camera_topics handshake.
-			CamObj->SetStringField(TEXT("dtype"), TEXT("bgra8"));
+			// Real / SemSeg / InstanceSeg all ship 4-byte BGRA. Real uses the
+			// display-referred FinalColorLDR sRGB contract; segmentation keeps
+			// its ID-preserving BGRA tint payload.
+			CamObj->SetStringField(
+				TEXT("dtype"),
+				Cam->CaptureMode == EMjCameraMode::Real
+					? TEXT("bgra8_srgb")
+					: TEXT("bgra8"));
 			FURLabMsgpackUtil::SetBinaryField(CamObj, TEXT("data"),
 				reinterpret_cast<const uint8*>(Pixels.GetData()),
 				Pixels.Num() * sizeof(FColor));

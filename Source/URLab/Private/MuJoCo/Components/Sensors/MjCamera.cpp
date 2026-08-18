@@ -341,7 +341,8 @@ private:
 std::atomic<bool> FCameraZmqWorker::bPublishersPaused{false};
 
 FCameraZmqWorker::FCameraZmqWorker(const FString& InEndpoint, const FString& InTopic, FIntPoint InRes)
-	: RequestedEndpoint(InEndpoint), Topic(InTopic), resolution(InRes), bStopThread(false)
+	: RequestedEndpoint(InEndpoint), Topic(InTopic),
+	  FrameWidth(InRes.X), FrameHeight(InRes.Y), bStopThread(false)
 {
 	BoundEndpoint = RequestedEndpoint;
 	WorkEvent = FPlatformProcess::GetSynchEventFromPool(/*bIsManualReset=*/false);
@@ -355,6 +356,28 @@ FCameraZmqWorker::~FCameraZmqWorker()
 		FPlatformProcess::ReturnSynchEventToPool(WorkEvent);
 		WorkEvent = nullptr;
 	}
+}
+
+void FCameraZmqWorker::SetFrameResolution(FIntPoint InResolution)
+{
+	if (InResolution.X <= 0 || InResolution.Y <= 0)
+	{
+		return;
+	}
+
+	FrameWidth.store(InResolution.X, std::memory_order_release);
+	FrameHeight.store(InResolution.Y, std::memory_order_release);
+	if (WorkEvent)
+	{
+		WorkEvent->Trigger();
+	}
+}
+
+FIntPoint FCameraZmqWorker::GetFrameResolution() const
+{
+	return FIntPoint(
+		FrameWidth.load(std::memory_order_acquire),
+		FrameHeight.load(std::memory_order_acquire));
 }
 
 bool FCameraZmqWorker::Init()
@@ -434,13 +457,15 @@ uint32 FCameraZmqWorker::Run()
 
 	while (!bStopThread)
 	{
-		const int32 ExpectedPixels = resolution.X * resolution.Y;
+		const FIntPoint FrameResolution = GetFrameResolution();
+		const int64 ExpectedPixels = static_cast<int64>(FrameResolution.X)
+			* static_cast<int64>(FrameResolution.Y);
 		bool bSent = false;
 
 		TArray<FColor> ColorFrame;
 		if (FrameQueue.Dequeue(ColorFrame))
 		{
-			if (ColorFrame.Num() == ExpectedPixels)
+			if (ExpectedPixels > 0 && ColorFrame.Num() == ExpectedPixels)
 			{
 				SendBinary(ColorFrame.GetData(), ColorFrame.Num() * sizeof(FColor));
 			}
@@ -450,7 +475,7 @@ uint32 FCameraZmqWorker::Run()
 		TArray<float> FloatFrame;
 		if (FloatFrameQueue.Dequeue(FloatFrame))
 		{
-			if (FloatFrame.Num() == ExpectedPixels)
+			if (ExpectedPixels > 0 && FloatFrame.Num() == ExpectedPixels)
 			{
 				SendBinary(FloatFrame.GetData(), FloatFrame.Num() * sizeof(float));
 			}
@@ -534,6 +559,7 @@ UMjDebugVisualizer* FindDebugVisualizer(UWorld* FallbackWorld = nullptr)
 	}
 	return nullptr;
 }
+
 void RestoreProjectLightingForRealCapture(USceneCaptureComponent2D* CaptureComponent)
 {
 	if (!CaptureComponent)
@@ -666,6 +692,7 @@ void UMjCamera::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEve
 	}
 }
 #endif
+
 void UMjCamera::TickComponent(float DeltaTime, ELevelTick TickType,
 	FActorComponentTickFunction* ThisTickFunction)
 {
@@ -1192,6 +1219,7 @@ void UMjCamera::RegisterWithStreamingManager()
 
 void UMjCamera::EnsureBroadcastWorkers()
 {
+	const FIntPoint RuntimeResolution = GetRuntimeResolution();
 	if (bEnableZmqBroadcast && !ZmqWorker)
 	{
 		AMjArticulation* Articulation = Cast<AMjArticulation>(GetOwner());
@@ -1200,16 +1228,27 @@ void UMjCamera::EnsureBroadcastWorkers()
 			: (GetOwner() ? GetOwner()->GetName() : TEXT("unknown"));
 		const FString Topic = FString::Printf(
 			TEXT("%s/camera/%s"), *Prefix, *GetName());
-		const FIntPoint Res(
-			resolution.Num() > 0 ? resolution[0] : 0,
-			resolution.Num() > 1 ? resolution[1] : 0);
-		ZmqWorker = new FCameraZmqWorker(ZmqEndpoint, Topic, Res);
+		ZmqWorker = new FCameraZmqWorker(
+			ZmqEndpoint, Topic, RuntimeResolution);
 		WorkerThread = FRunnableThread::Create(
 			ZmqWorker, TEXT("CameraZmqWorkerThread"), 0, TPri_BelowNormal);
+	}
+	if (ZmqWorker)
+	{
+		// The worker is intentionally bound even for a disabled camera. Once
+		// capture creates the live RT, refresh the size it validates frames
+		// against instead of retaining its initial 0x0 placeholder.
+		ZmqWorker->SetFrameResolution(RuntimeResolution);
 	}
 
 	if (bEnableShmBroadcast && !ShmWriter)
 	{
+		if (RuntimeResolution.X <= 0 || RuntimeResolution.Y <= 0)
+		{
+			// SHM has a fixed-size backing region, so defer its creation until
+			// the camera's render target exists.
+			return;
+		}
 		AMjArticulation* Articulation = Cast<AMjArticulation>(GetOwner());
 		const FString Prefix = Articulation
 			? Articulation->GetName()
@@ -1220,11 +1259,8 @@ void UMjCamera::EnsureBroadcastWorkers()
 		const FString FullPath = FPaths::Combine(
 			Dir,
 			FString::Printf(TEXT("cam_%s_%s.shm"), *Prefix, *GetName()));
-		const FIntPoint ShmRes(
-			resolution.Num() > 0 ? resolution[0] : 0,
-			resolution.Num() > 1 ? resolution[1] : 0);
 		ShmWriter = new FCameraShmWriter();
-		if (!ShmWriter->Open(FullPath, ShmRes))
+		if (!ShmWriter->Open(FullPath, RuntimeResolution))
 		{
 			delete ShmWriter;
 			ShmWriter = nullptr;
@@ -1452,6 +1488,7 @@ FString UMjCamera::GetRuntimeStatusText(bool bIncludeDebugMetrics) const
 		ActualSourceFps,
 		*BroadcastStatus);
 }
+
 void UMjCamera::SetCameraEnabled(bool bEnable)
 {
 	if (bCameraEnabled == bEnable && bStreamingEnabled == bEnable)
@@ -1566,6 +1603,43 @@ FString UMjCamera::GetActualZmqEndpoint() const
 		return ZmqWorker->GetBoundEndpoint();
 	}
 	return ZmqEndpoint;
+}
+
+FIntPoint UMjCamera::GetRuntimeResolution() const
+{
+	auto IsValidResolution = [](int32 Width, int32 Height) {
+		return Width > 0 && Height > 0;
+	};
+
+	if (RenderTarget && IsValidResolution(RenderTarget->SizeX, RenderTarget->SizeY))
+	{
+		return FIntPoint(RenderTarget->SizeX, RenderTarget->SizeY);
+	}
+
+	if (CaptureComponent && CaptureComponent->TextureTarget
+		&& IsValidResolution(CaptureComponent->TextureTarget->SizeX,
+			CaptureComponent->TextureTarget->SizeY))
+	{
+		return FIntPoint(
+			CaptureComponent->TextureTarget->SizeX,
+			CaptureComponent->TextureTarget->SizeY);
+	}
+
+	if (ZmqWorker)
+	{
+		const FIntPoint PayloadResolution = ZmqWorker->GetFrameResolution();
+		if (IsValidResolution(PayloadResolution.X, PayloadResolution.Y))
+		{
+			return PayloadResolution;
+		}
+	}
+
+	if (resolution.Num() >= 2 && IsValidResolution(resolution[0], resolution[1]))
+	{
+		return FIntPoint(resolution[0], resolution[1]);
+	}
+
+	return FIntPoint::ZeroValue;
 }
 
 // ---------------------------------------------------------------------------

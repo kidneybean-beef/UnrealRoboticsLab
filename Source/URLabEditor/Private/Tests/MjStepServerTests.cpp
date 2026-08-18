@@ -135,6 +135,17 @@ bool FMjStepServerNoManagerGuard::RunTest(const FString& Parameters)
 	AssertNoManager(TEXT("recording_start"));
 	AssertNoManager(TEXT("replay_start"));
 
+	// Runtime discovery is intentionally sessionless, but remains PIE-only.
+	{
+		TSharedPtr<FJsonObject> DescribeReq = MakeShared<FJsonObject>();
+		DescribeReq->SetStringField(TEXT("op"), TEXT("describe_runtime"));
+		TSharedPtr<FJsonObject> Reply = Disp->Dispatch(DescribeReq);
+		FString Code;
+		Reply->TryGetStringField(TEXT("code"), Code);
+		TestEqual(TEXT("describe_runtime -> no_active_manager pre-PIE"),
+			Code, FString(TEXT("no_active_manager")));
+	}
+
 	// hello must succeed pre-PIE so editor-time clients can connect.
 	// Run last because it generates a fresh session id that would
 	// invalidate the planted "test-session" used by AssertNoManager.
@@ -1744,6 +1755,11 @@ bool FMjStepServerMetaOpReturnsRegistry::RunTest(const FString& Parameters)
 	TestTrue(TEXT("set_qpos is in 'runtime' namespace"),
 		NamespaceByOp.Contains(TEXT("set_qpos"))
 			&& NamespaceByOp[TEXT("set_qpos")] == TEXT("runtime"));
+	TestTrue(TEXT("describe_runtime is manager_required / runtime"),
+		NamespaceByOp.Contains(TEXT("describe_runtime"))
+			&& NamespaceByOp[TEXT("describe_runtime")] == TEXT("runtime")
+			&& CategoryByOp.Contains(TEXT("describe_runtime"))
+			&& CategoryByOp[TEXT("describe_runtime")] == TEXT("manager_required"));
 	for (const TCHAR* Op : {TEXT("set_mocap_pose"), TEXT("read_mocap_pose"),
 			 TEXT("get_contacts"), TEXT("list_keyframes"),
 			 TEXT("get_camera_enabled"), TEXT("set_camera_enabled")})
@@ -1916,7 +1932,198 @@ bool FMjStepServerCameraEnabledOps::RunTest(const FString& Parameters)
 }
 
 // ---------------------------------------------------------------------------
-// 20. Registry-driven dispatch: an unregistered op returns
+// 20. Session-safe runtime discovery: camera-only readers can discover ZMQ
+//     endpoints without replacing an established hello controller session.
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMjStepServerDescribeRuntime,
+	"URLab.StepServer.DescribeRuntime",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMjStepServerDescribeRuntime::RunTest(const FString& Parameters)
+{
+	FMjUESession S;
+	if (!S.Init())
+	{
+		AddError(S.LastError);
+		return false;
+	}
+
+	UMjCamera* Camera = NewObject<UMjCamera>(S.Robot, TEXT("RuntimeDescriptionCamera"));
+	Camera->MjName = TEXT("front_depth");
+	Camera->CaptureMode = EMjCameraMode::Depth;
+	Camera->DepthNearCm = 20.0f;
+	Camera->DepthFarCm = 5000.0f;
+	Camera->bEnableZmqBroadcast = true;
+	Camera->resolution = {320, 240};
+	Camera->RegisterComponent();
+	Camera->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+
+	UMjCamera* RealCamera = NewObject<UMjCamera>(S.Robot, TEXT("RuntimeDescriptionRgbCamera"));
+	RealCamera->MjName = TEXT("front_rgb");
+	RealCamera->CaptureMode = EMjCameraMode::Real;
+	RealCamera->bEnableZmqBroadcast = true;
+	RealCamera->resolution = {640, 480};
+	RealCamera->RegisterComponent();
+	RealCamera->AttachToComponent(S.Body, FAttachmentTransformRules::KeepRelativeTransform);
+
+	FURLabRpcDispatcher* Disp = S.Manager->GetStepDispatcher();
+	if (!Disp)
+	{
+		AddError(TEXT("dispatcher missing"));
+		RealCamera->DestroyComponent();
+		Camera->DestroyComponent();
+		S.Cleanup();
+		return false;
+	}
+
+	// It is valid with no session at all while PIE is active.
+	TSharedPtr<FJsonObject> DescribeReq = MakeShared<FJsonObject>();
+	DescribeReq->SetStringField(TEXT("op"), TEXT("describe_runtime"));
+	Disp->SetActiveSessionIdForTest(TEXT(""));
+	TSharedPtr<FJsonObject> NoSessionReply = Disp->Dispatch(DescribeReq);
+	TestEqual(TEXT("sessionless runtime discovery succeeds in PIE"),
+		NoSessionReply->GetStringField(TEXT("op")),
+		FString(TEXT("describe_runtime_ok")));
+
+	// Model a controller session that the camera sidecar must not disturb.
+	Disp->SetActiveSessionIdForTest(TEXT("controller-session"));
+	Disp->SetActiveStepMode(EStepMode::Direct);
+	Disp->SetActiveObservationLevelForTest(
+		FURLabRpcDispatcher::EObservationLevel::Full);
+	Disp->SetUseJsonEncoding(true);
+	const FString SessionBefore = Disp->GetActiveSessionId();
+	const EStepMode StepModeBefore = Disp->GetActiveStepMode();
+	const FURLabRpcDispatcher::EObservationLevel ObservationBefore =
+		Disp->GetActiveObservationLevel();
+	const bool bJsonBefore = Disp->GetUseJsonEncoding();
+	const int64 StepCounterBefore = Disp->GetStepCounter();
+	const bool bCameraEnabledBefore = Camera->IsCameraEnabled();
+
+	TSharedPtr<FJsonObject> Reply = Disp->Dispatch(DescribeReq);
+
+	TestEqual(TEXT("describe_runtime reply"),
+		Reply->GetStringField(TEXT("op")), FString(TEXT("describe_runtime_ok")));
+	TestTrue(TEXT("runtime reply reports active manager"),
+		Reply->GetBoolField(TEXT("manager_present")));
+	TestFalse(TEXT("runtime reply has no session_id"), Reply->HasField(TEXT("session_id")));
+	TestFalse(TEXT("runtime reply has no mjb"), Reply->HasField(TEXT("mjb")));
+	TestFalse(TEXT("runtime reply has no mjb_base64"), Reply->HasField(TEXT("mjb_base64")));
+	TestFalse(TEXT("runtime reply has no shm_session_dir"), Reply->HasField(TEXT("shm_session_dir")));
+	TestFalse(TEXT("runtime reply has no assets"), Reply->HasField(TEXT("vfs_assets")));
+
+	const TArray<TSharedPtr<FJsonValue>>* Articulations = nullptr;
+	TestTrue(TEXT("runtime reply has articulations"),
+		Reply->TryGetArrayField(TEXT("articulations"), Articulations)
+			&& Articulations && Articulations->Num() > 0);
+	if (Articulations && Articulations->Num() > 0)
+	{
+		const TSharedPtr<FJsonObject> Articulation = (*Articulations)[0]->AsObject();
+		const TSharedPtr<FJsonObject>* Cameras = nullptr;
+		TestTrue(TEXT("runtime reply has camera_topics"),
+			Articulation->TryGetObjectField(TEXT("camera_topics"), Cameras));
+		if (Cameras && Cameras->IsValid())
+		{
+			const TSharedPtr<FJsonObject>* CameraJson = nullptr;
+			TestTrue(TEXT("runtime camera advertised"),
+				(*Cameras)->TryGetObjectField(Camera->GetName(), CameraJson));
+			if (CameraJson && CameraJson->IsValid())
+			{
+				TestEqual(TEXT("runtime camera mode"),
+					(*CameraJson)->GetStringField(TEXT("mode")), FString(TEXT("depth")));
+				TestEqual(TEXT("runtime camera payload encoding"),
+					(*CameraJson)->GetStringField(TEXT("payload_encoding")),
+					FString(TEXT("float32_cm")));
+				TestEqual(TEXT("runtime camera ROS encoding"),
+					(*CameraJson)->GetStringField(TEXT("ros_encoding")),
+					FString(TEXT("32FC1")));
+				const TArray<TSharedPtr<FJsonValue>>* Resolution = nullptr;
+				TestTrue(TEXT("runtime camera uses active render-target resolution"),
+					(*CameraJson)->TryGetArrayField(TEXT("resolution"), Resolution)
+						&& Resolution && Resolution->Num() == 2
+						&& (*Resolution)[0]->AsNumber() == 320.0
+						&& (*Resolution)[1]->AsNumber() == 240.0);
+				TestTrue(TEXT("runtime camera marks ZMQ configured"),
+					(*CameraJson)->GetBoolField(TEXT("zmq_broadcast_enabled")));
+				TestFalse(TEXT("runtime camera reports inactive publisher when capture is off"),
+					(*CameraJson)->GetBoolField(TEXT("zmq_broadcast_active")));
+			}
+
+			const TSharedPtr<FJsonObject>* RealCameraJson = nullptr;
+			TestTrue(TEXT("runtime real camera advertised"),
+				(*Cameras)->TryGetObjectField(RealCamera->GetName(), RealCameraJson));
+			if (RealCameraJson && RealCameraJson->IsValid())
+			{
+				TestEqual(TEXT("runtime real camera mode"),
+					(*RealCameraJson)->GetStringField(TEXT("mode")), FString(TEXT("real")));
+				TestEqual(TEXT("runtime real camera payload encoding"),
+					(*RealCameraJson)->GetStringField(TEXT("payload_encoding")),
+					FString(TEXT("bgra8_srgb")));
+				TestEqual(TEXT("runtime real camera ROS encoding"),
+					(*RealCameraJson)->GetStringField(TEXT("ros_encoding")),
+					FString(TEXT("rgb8")));
+			}
+		}
+	}
+
+	TSharedPtr<FJsonObject> Handshake = FURLabRpcDispatcher::BuildHandshakePayload(
+		S.Manager, TEXT("runtime-description-handshake"), TEXT("urlab/test"));
+	const TArray<TSharedPtr<FJsonValue>>* HandshakeArticulations = nullptr;
+	if (Handshake->TryGetArrayField(TEXT("articulations"), HandshakeArticulations)
+		&& HandshakeArticulations && HandshakeArticulations->Num() > 0)
+	{
+		const TSharedPtr<FJsonObject> HandshakeArticulation =
+			(*HandshakeArticulations)[0]->AsObject();
+		const TSharedPtr<FJsonObject>* HandshakeCameras = nullptr;
+		if (HandshakeArticulation->TryGetObjectField(TEXT("camera_topics"), HandshakeCameras)
+			&& HandshakeCameras && HandshakeCameras->IsValid())
+		{
+			const TSharedPtr<FJsonObject>* HandshakeRealCamera = nullptr;
+			TestTrue(TEXT("hello real camera advertised"),
+				(*HandshakeCameras)->TryGetObjectField(
+					RealCamera->GetName(), HandshakeRealCamera));
+			if (HandshakeRealCamera && HandshakeRealCamera->IsValid())
+			{
+				TestEqual(TEXT("hello real camera payload encoding"),
+					(*HandshakeRealCamera)->GetStringField(TEXT("payload_encoding")),
+					FString(TEXT("bgra8_srgb")));
+			}
+		}
+	}
+
+	TestEqual(TEXT("session survives runtime discovery"),
+		Disp->GetActiveSessionId(), SessionBefore);
+	TestEqual(TEXT("step mode survives runtime discovery"),
+		Disp->GetActiveStepMode(), StepModeBefore);
+	TestEqual(TEXT("observation level survives runtime discovery"),
+		Disp->GetActiveObservationLevel(), ObservationBefore);
+	TestEqual(TEXT("encoding survives runtime discovery"),
+		Disp->GetUseJsonEncoding(), bJsonBefore);
+	TestEqual(TEXT("step counter survives runtime discovery"),
+		Disp->GetStepCounter(), StepCounterBefore);
+	TestEqual(TEXT("camera power survives runtime discovery"),
+		Camera->IsCameraEnabled(), bCameraEnabledBefore);
+
+	// A normal session-protected call still authenticates against the original
+	// controller session after the sidecar discovery request.
+	TSharedPtr<FJsonObject> CameraStateReq = MakeShared<FJsonObject>();
+	CameraStateReq->SetStringField(TEXT("op"), TEXT("get_camera_enabled"));
+	CameraStateReq->SetStringField(TEXT("session_id"), SessionBefore);
+	CameraStateReq->SetStringField(TEXT("articulation"), S.Robot->GetName());
+	CameraStateReq->SetStringField(TEXT("camera"), TEXT("front_depth"));
+	TSharedPtr<FJsonObject> CameraStateReply = Disp->Dispatch(CameraStateReq);
+	TestEqual(TEXT("existing session remains usable"),
+		CameraStateReply->GetStringField(TEXT("op")),
+		FString(TEXT("get_camera_enabled_ok")));
+
+	RealCamera->DestroyComponent();
+	Camera->DestroyComponent();
+	S.Cleanup();
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// 21. Registry-driven dispatch: an unregistered op returns
 //     `unknown_op`; an editor-only op with no registered handler in a
 //     test fixture (where StartupModule didn't run) returns
 //     `not_in_editor`.

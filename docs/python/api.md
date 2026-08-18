@@ -76,6 +76,15 @@ auto-absorbed; call `discover()` again only to change `observations`.
 Stops streaming threads, reverts the auto-promoted step mode, closes
 the transport. Idempotent.
 
+### Camera-sidecar discovery
+
+The raw protocol also exposes sessionless `describe_runtime` for camera-only
+sidecars. It is intentionally separate from `URLabClient.discover()`: the
+latter performs `hello`, which establishes or replaces the active controller
+session. A sidecar that only needs camera ZMQ endpoints must send
+`{"op":"describe_runtime"}` directly and must not use `hello` for discovery.
+See [Protocol Reference](../reference/protocol.md#describe_runtime).
+
 ## Transports
 
 ### ZMQ (default)
@@ -242,6 +251,10 @@ client.runtime.set_sim_options(**opts) -> SimOptions           # timestep, gravi
 client.runtime.set_mode(mode) -> StepMode
 client.runtime.forward() -> dict                               # mj_forward, no integration
 ```
+
+`describe_runtime` is intentionally not a session-bound `client.runtime`
+mutator. It is a read-only wire endpoint for external sidecars; see
+[Camera-sidecar discovery](#camera-sidecar-discovery).
 
 !!! warning "Gains are not on runtime"
     There is no `client.runtime.set_gains(...)`. PD gains are set
@@ -588,6 +601,7 @@ cam.depth_near_cm  # depth-preview near range in centimetres
 cam.depth_far_cm   # depth-preview far range in centimetres
 cam.enabled        # initial master-switch state from the handshake
 cam.dtype          # uint8 (real / segm) or float32 (depth)
+cam.payload_encoding  # bgra8_srgb / bgra8_linear / float32_cm / bgra8
 cam.latest_frame   # np.ndarray | None
 cam.sim_time       # float | None
 ```
@@ -611,9 +625,16 @@ retained, so existing subscribers reconnect when capture is enabled again.
 
 | Mode | Shape | Channels |
 |---|---|---|
-| `real` | `(H, W, 4)` | RGBA |
+| `real` | `(H, W, 4)` | RGBA; transfer identified by `payload_encoding` |
 | `depth` | `(H, W)` | float32 metres |
 | `semantic` / `instance` | `(H, W, 4)` | BGRA per-class / per-instance tint |
+
+Current URLab plugins advertise `real` as `payload_encoding == "bgra8_srgb"`.
+The client changes native BGRA wire order to RGBA but leaves the display-ready
+sRGB values unchanged. `bgra8_linear` remains supported for older compatible
+plugins; browser and ROS publishers apply the linear-to-sRGB transfer only for
+that legacy contract. Custom frame consumers must branch on `payload_encoding`
+rather than guessing.
 
 ## Scene composition helpers
 

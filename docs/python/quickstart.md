@@ -231,7 +231,7 @@ or `puppet`:
 
 ```python
 client.step(n_steps=1, include_cameras=True)
-frame = robot.cameras["wrist"].latest_frame   # (H, W, 4) RGBA uint8
+frame = robot.cameras["wrist"].latest_frame   # (H, W, 4) RGBA uint8; inspect payload_encoding
 ```
 
 In `live` mode, per-camera SUB threads keep `latest_frame` fresh in the

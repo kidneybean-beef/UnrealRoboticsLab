@@ -66,7 +66,9 @@ sequenceDiagram
     end
 ```
 
-`hello` and `meta` are the only pre-session ops. Every other request
+`hello`, `meta`, and `describe_runtime` are the only pre-session ops.
+`hello` creates or replaces the active session; `meta` and
+`describe_runtime` are read-only and do not change it. Every other request
 carries the `session_id` from `hello_ok`; a mismatch returns
 `session_expired`.
 
@@ -159,7 +161,25 @@ the model loses (all kinds compile to `<general>`). `original_names`
 maps live (possibly UE-renamed) names back to the source XML names per
 category. Camera `mode` is `real` / `depth` / `semantic` / `instance`.
 `depth_near_cm` and `depth_far_cm` expose the fixed range used by URLab's
-depth preview.
+depth preview. `fovy` is always MuJoCo's vertical field of view in degrees;
+Unreal converts it to the horizontal projection required by its SceneCapture
+using the advertised resolution.
+
+All camera metadata now also includes runtime transport state:
+
+- `enabled` / `streaming` - camera capture state.
+- `zmq_broadcast_enabled` / `zmq_broadcast_active` - authored ZMQ setting and
+  whether a publisher is currently bound.
+- `payload_encoding` - `bgra8_srgb` (`real`), `float32_cm` (`depth`), or
+  `bgra8` (`semantic` / `instance`).
+- `ros_encoding` - the sidecar's corresponding ROS image encoding: `rgb8`,
+  `32FC1`, or `bgra8`.
+
+`bgra8_srgb` is the current Real-camera contract: native UE `FColor` BGRA
+bytes from `SCS_FinalColorLDR` in display-referred sRGB. A consumer only
+reorders BGRA to RGB before emitting ROS `rgb8` or a browser image.
+`bgra8_linear` remains supported for older plugins; consumers must apply one
+linear-to-sRGB transfer only for that legacy contract.
 
 ### Entities block
 
@@ -195,6 +215,51 @@ Opt-in (the payload can be tens of MB). When `hello` requests
 
 This lets a client reload the model fully offline, for MJX, a different
 MuJoCo build, or a headless renderer.
+
+## `describe_runtime`
+
+Read-only PIE runtime discovery for camera-only readers such as the C++ ROS2
+`urlab_camera_bridge`. It is deliberately sessionless so a sidecar can discover
+camera PUB endpoints without replacing the Python policy server's active
+`hello` session.
+
+Request:
+
+```json
+{ "op": "describe_runtime" }
+```
+
+Reply:
+
+```json
+{
+  "op": "describe_runtime_ok",
+  "urlab_version": "urlab/A.B.C",
+  "mujoco_version": "3.x.y",
+  "mujoco_version_int": 3xy,
+  "manager_present": true,
+  "articulations": [
+    {
+      "prefix": "g1",
+      "actor_id": "robot_0",
+      "camera_topics": { "head_rgb": { "...": "..." } }
+    }
+  ]
+}
+```
+
+The articulation and camera metadata uses the same serializer as `hello`, so
+camera names, modes, live output resolution, FOV, depth range, ZMQ
+endpoint/topic, payload encoding, and runtime broadcaster state stay consistent
+between both replies.
+The reply never carries `session_id`, `mjb`, `shm_session_dir`, compiled XML,
+or assets. Before PIE has an active `AAMjManager`, it returns
+`error/no_active_manager`.
+
+`describe_runtime` must not change the active session id, encoding mode,
+observation level, step count, controller source, or camera state. Camera
+enable/disable remains owned by URLab UI, Blueprint, or the established
+controller session.
 
 ## `meta`
 
@@ -321,13 +386,16 @@ When `include_cameras` is non-false, the reply gains a `cameras` block:
 ```json
 "cameras": {
   "head_rgbd": { "width": 848, "height": 480, "dtype": "float32", "data": "<bytes>" },
-  "wrist_rgb": { "width": 640, "height": 480, "dtype": "bgra8",   "data": "<bytes>" }
+  "wrist_rgb": { "width": 640, "height": 480, "dtype": "bgra8_srgb", "data": "<bytes>" }
 }
 ```
 
-`dtype` is `bgra8` (4 bytes/pixel) for Real / Semantic / Instance and
-`float32` for Depth. The bridge swaps Real to RGBA on receive and keeps
-seg modes BGRA so consumers can map color to class id.
+`dtype` is `bgra8_srgb` (4 bytes/pixel) for Real, `bgra8` for Semantic /
+Instance, and `float32` for Depth. The client swaps Real frames from BGRA to
+RGBA on receive but preserves their advertised transfer function; web and ROS
+publishers do not gamma-correct this current contract. They retain one
+linear-to-sRGB transfer for legacy `bgra8_linear` producers. Segmentation stays
+BGRA so consumers can map color to class id.
 
 `include_cameras` accepts `true` (every camera, latest cached frame),
 `false`, or a per-camera object like `{"head_rgbd": "sync"}`. `"sync"`

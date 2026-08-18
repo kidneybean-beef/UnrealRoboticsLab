@@ -31,7 +31,7 @@ Use `GetSensorScalar` for scalar readings (touch, joint position, clock) and `Ge
 
 ## Cameras
 
-A `UMjCamera` renders the scene from a fixed viewpoint into a render target you can preview in the dashboard or stream to Python. Imported cameras keep their MuJoCo intrinsics: where the MJCF used `focal`, `focalpixel`, or `sensorsize`, the importer derives the field of view so the Unreal camera matches MuJoCo. See [Importing Robots](importing.md).
+A `UMjCamera` renders the scene from a fixed viewpoint into a render target you can preview in the dashboard or stream to Python. Imported cameras keep their MuJoCo intrinsics: where the MJCF used `focal`, `focalpixel`, or `sensorsize`, the importer derives `fovy`. MuJoCo defines this value vertically; URLab converts it to the horizontal field of view required by Unreal using the configured sensor resolution. See [Importing Robots](importing.md).
 
 ### Capture modes
 
@@ -39,7 +39,7 @@ Each camera has a `CaptureMode` property (`EMjCameraMode`), set per-camera at de
 
 | Mode | Output |
 |---|---|
-| `Real` (default) | Photoreal RGB. Matches the viewport, respects post-process. |
+| `Real` (default) | Photoreal RGB from the robot-head camera. |
 | `Depth` | Linear scene depth, in centimetres. |
 | `SemanticSegmentation` | A color tint per actor class. |
 | `InstanceSegmentation` | A unique color tint per body. |
@@ -47,6 +47,10 @@ Each camera has a `CaptureMode` property (`EMjCameraMode`), set per-camera at de
 One camera produces one stream. To capture RGB plus depth plus masks from the same viewpoint, place several cameras at the same transform with different modes. Segmentation modes do not swap materials on the real meshes, so an RGB camera and a segmentation camera can stream the same frame at once without contaminating each other.
 
 For `Depth`, also set `DepthNearCm` (default 10) and `DepthFarCm` (default 10000); the dashboard uses these to normalise the grayscale preview.
+
+Anti-aliasing is controlled by the underlying Scene Capture component's
+**Advanced Show Flags**. URLab does not expose a second Temporal AA switch.
+Motion blur remains disabled for URLab cameras.
 
 !!! note
     `CaptureMode` is read when streaming starts. To change the mode of a camera that is already running, toggle streaming off and on:
@@ -68,7 +72,32 @@ Use the toggle above a feed to start or stop that camera during simulation.
 Camera names and toggles follow the selected articulation, so the same UI works
 for any robot and camera naming scheme. See [Simulate Dashboard](dashboard.md).
 
-For headless or full-framerate capture, stream frames to Python over the bridge. Each camera can broadcast over ZMQ or shared memory; the consumer interprets the bytes per the camera's mode (RGBA for `Real`, float32 centimetres for `Depth`, BGRA tint for the segmentation modes). See [Python Policies](../python/policies.md) and the [bridge protocol](../reference/protocol.md).
+For headless or full-framerate capture, stream frames to Python over the bridge.
+Each camera can broadcast over ZMQ or shared memory: `Real` uses native BGRA8
+display-referred sRGB bytes and is channel-swizzled to RGBA by the Python
+client. Web and ROS display publishers do not apply another color transfer.
+`Depth` uses float32 centimetres; segmentation modes use their ID-preserving
+BGRA tint.
+Read `payload_encoding` rather than assuming a color transfer function when
+writing a custom consumer. See [Python Policies](../python/policies.md) and the
+[bridge protocol](../reference/protocol.md).
+
+`Real` uses an independent `SceneCaptureComponent2D` because URLab captures and
+reads the sensor target immediately. It does not share the possessed gameplay
+camera's main-view render pass. A 640x480 sensor therefore may not look identical
+to a high-resolution editor viewport, especially on dense city geometry.
+URLab explicitly restores the project's configured dynamic-GI and reflection
+methods for Real cameras because UE disables both by default for independent
+scene captures. World Post Process Volumes are blended by Unreal at the sensor's
+actual location, respecting bounds, priority, and blend weight; URLab does not
+copy an arbitrary volume into every camera. Post-process overrides authored on
+the camera component remain available for sensor-specific tuning.
+Raise the camera `Resolution` before increasing capture rate when visual detail
+is more important than camera-render cost.
+
+ROS2 camera publishers expose a centered, zero-distortion pinhole
+`CameraInfo` derived from the same resolution and vertical `fovy`. This keeps
+RGB, depth, semantic, and instance projection metadata aligned.
 
 !!! warning
     Camera capture modes are independent of the key-`6` viewport segmentation overlay in [Debug Visualization](debug.md). The hotkey overlay swaps real materials and therefore appears in any capture; the per-camera modes are the right tool for clean, persistent RGB, depth, or mask streams. Note that the segmentation tints are lit-shaded rather than flat, so they are good for visual debugging but not pixel-exact ground truth.

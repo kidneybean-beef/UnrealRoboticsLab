@@ -141,6 +141,12 @@ public:
 		const FString& URLabVer,
 		bool bIncludeAssets = false);
 
+	/** Read-only, sessionless runtime discovery used by camera-only sidecars.
+	 *  Unlike hello, this never changes the active session, encoding,
+	 *  observation level, step counter, controller, or camera state. */
+	static TSharedPtr<FJsonObject> BuildRuntimeDescriptionPayload(
+		AAMjManager* Manager, const FString& URLabVer);
+
 	static void ApplyStepCtrl(AAMjManager* Manager, const FMjStepRequest& Req,
 		mjModel* m, mjData* d);
 
@@ -224,6 +230,7 @@ private:
 	// Op handlers
 	TSharedPtr<FJsonObject> HandleHello(const TSharedPtr<FJsonObject>& Req);
 	TSharedPtr<FJsonObject> HandleMeta(const TSharedPtr<FJsonObject>& Req);
+	TSharedPtr<FJsonObject> HandleDescribeRuntime(const TSharedPtr<FJsonObject>& Req);
 	TSharedPtr<FJsonObject> HandleStep(const TSharedPtr<FJsonObject>& Req);
 	TSharedPtr<FJsonObject> HandleReset(const TSharedPtr<FJsonObject>& Req);
 	TSharedPtr<FJsonObject> HandleForward(const TSharedPtr<FJsonObject>& Req);
